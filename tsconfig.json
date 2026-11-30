@@ -17,5 +17,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["vite/client", "google.maps", "node"]
   },
-  "include": ["src", "server.ts", "server", "vite.config.ts"]
+  "include": ["src", "server.ts", "server", "api", "vite.config.ts"]
 }

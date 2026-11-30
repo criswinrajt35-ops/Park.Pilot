@@ -90,9 +90,12 @@ export function sanitizePlate(input: string): string {
 export function signQrPayload(
   bookingCode: string,
   facilityId: string,
-  slotId: string
+  slotId: string,
+  vehiclePlate = 'UNSPECIFIED',
+  durationHours = 1
 ): string {
-  const core = `PKP1.${bookingCode}.${facilityId}.${slotId}`;
+  const plateB64 = Buffer.from(vehiclePlate, 'utf8').toString('base64url');
+  const core = `PKP2.${bookingCode}.${facilityId}.${slotId}.${plateB64}.${durationHours}`;
   const sig = crypto
     .createHmac('sha256', QR_SIGNING_SECRET)
     .update(core)
@@ -106,37 +109,76 @@ export function verifyQrPayload(rawPayload: string): {
   bookingCode?: string;
   facilityId?: string;
   slotId?: string;
+  vehiclePlate?: string;
+  durationHours?: number;
   reason: string;
 } {
   const trimmed = rawPayload.trim();
   const parts = trimmed.split('.');
-  if (parts.length !== 5 || parts[0] !== 'PKP1') {
-    return { valid: false, reason: 'Unrecognized QR pass format.' };
+
+  if (parts[0] === 'PKP2' && parts.length === 7) {
+    const [, bookingCode, facilityId, slotId, plateB64, durationStr, providedSig] = parts;
+    const durationHours = Number(durationStr);
+    if (!bookingCode || !facilityId || !slotId || !plateB64 || !Number.isFinite(durationHours) || !providedSig) {
+      return { valid: false, reason: 'Incomplete QR pass payload.' };
+    }
+
+    const core = `PKP2.${bookingCode}.${facilityId}.${slotId}.${plateB64}.${durationStr}`;
+    const expectedSig = crypto
+      .createHmac('sha256', QR_SIGNING_SECRET)
+      .update(core)
+      .digest('base64url')
+      .slice(0, 24);
+
+    if (!timingSafeEqualStr(providedSig, expectedSig)) {
+      return { valid: false, reason: 'QR cryptographic signature mismatch (tampered or invalid pass).' };
+    }
+
+    let vehiclePlate = '';
+    try {
+      vehiclePlate = sanitizePlate(Buffer.from(plateB64, 'base64url').toString('utf8'));
+    } catch {
+      vehiclePlate = '';
+    }
+
+    return {
+      valid: true,
+      bookingCode,
+      facilityId,
+      slotId,
+      vehiclePlate,
+      durationHours,
+      reason: 'HMAC-SHA256 QR pass signature verified.'
+    };
   }
 
-  const [, bookingCode, facilityId, slotId, providedSig] = parts;
-  if (!bookingCode || !facilityId || !slotId || !providedSig) {
-    return { valid: false, reason: 'Incomplete QR pass payload.' };
+  if (parts[0] === 'PKP1' && parts.length === 5) {
+    const [, bookingCode, facilityId, slotId, providedSig] = parts;
+    if (!bookingCode || !facilityId || !slotId || !providedSig) {
+      return { valid: false, reason: 'Incomplete QR pass payload.' };
+    }
+
+    const core = `PKP1.${bookingCode}.${facilityId}.${slotId}`;
+    const expectedSig = crypto
+      .createHmac('sha256', QR_SIGNING_SECRET)
+      .update(core)
+      .digest('base64url')
+      .slice(0, 24);
+
+    if (!timingSafeEqualStr(providedSig, expectedSig)) {
+      return { valid: false, reason: 'QR cryptographic signature mismatch (tampered or invalid pass).' };
+    }
+
+    return {
+      valid: true,
+      bookingCode,
+      facilityId,
+      slotId,
+      reason: 'HMAC-SHA256 QR pass signature verified.'
+    };
   }
 
-  const core = `PKP1.${bookingCode}.${facilityId}.${slotId}`;
-  const expectedSig = crypto
-    .createHmac('sha256', QR_SIGNING_SECRET)
-    .update(core)
-    .digest('base64url')
-    .slice(0, 24);
-
-  if (!timingSafeEqualStr(providedSig, expectedSig)) {
-    return { valid: false, reason: 'QR cryptographic signature mismatch (tampered or invalid pass).' };
-  }
-
-  return {
-    valid: true,
-    bookingCode,
-    facilityId,
-    slotId,
-    reason: 'HMAC-SHA256 QR pass signature verified.'
-  };
+  return { valid: false, reason: 'Unrecognized QR pass format.' };
 }
 
 // Strict Zod schemas for untrusted API payloads

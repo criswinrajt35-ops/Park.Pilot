@@ -158,9 +158,10 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
       setGateActionError(null);
       try {
         const trimmed = payloadOrCode.trim();
-        const body = trimmed.startsWith('PKP1.')
-          ? { qrPayload: trimmed }
-          : { bookingCode: trimmed.toUpperCase() };
+        const body =
+          trimmed.startsWith('PKP1.') || trimmed.startsWith('PKP2.')
+            ? { qrPayload: trimmed }
+            : { bookingCode: trimmed.toUpperCase() };
 
         const res = await fetch('/api/operator/verify-qr', {
           method: 'POST',
