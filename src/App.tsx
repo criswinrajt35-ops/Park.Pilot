@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
 import {
   BookingCreateInput,
   ParkingBooking,
@@ -150,7 +149,7 @@ export default function App() {
 
   const activeNavId = interfaceRole === 'driver' ? driverTab : operatorTab;
 
-  const shell = (
+  return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
       {quotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
@@ -324,19 +323,4 @@ export default function App() {
       )}
     </div>
   );
-
-  if (mapsApiKey) {
-    return (
-      <APIProvider
-        apiKey={mapsApiKey}
-        libraries={['marker', 'maps']}
-        language="en"
-        region="IN"
-      >
-        {shell}
-      </APIProvider>
-    );
-  }
-
-  return shell;
 }

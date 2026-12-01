@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch server.ts",
     "start": "tsx server.ts --prod",
-    "build": "vite build",
+    "build": "vite build && node scripts/build-api.mjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

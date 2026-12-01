@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   APILoadingStatus,
+  APIProvider,
   AdvancedMarker,
   Map as GoogleMap,
   Pin,
@@ -15,13 +16,48 @@ interface FacilityLocationModalProps {
   onClose: () => void;
 }
 
+const FacilityMapViewport: React.FC<{ facility: ParkingFacility }> = ({ facility }) => {
+  const apiStatus = useApiLoadingStatus();
+
+  if (apiStatus === APILoadingStatus.FAILED || apiStatus === APILoadingStatus.AUTH_FAILURE) {
+    return (
+      <div className="flex h-full items-center justify-center px-6 text-center text-xs text-slate-600">
+        Unable to load map preview right now. Address: {facility.address}.
+      </div>
+    );
+  }
+
+  if (apiStatus !== APILoadingStatus.LOADED) {
+    return (
+      <div className="flex h-full items-center justify-center text-xs text-slate-500">
+        Loading facility location...
+      </div>
+    );
+  }
+
+  return (
+    <GoogleMap
+      defaultCenter={facility.position}
+      defaultZoom={15}
+      mapId="DEMO_MAP_ID"
+      gestureHandling="cooperative"
+      streetViewControl={false}
+      mapTypeControl={false}
+      internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+      className="h-full w-full"
+    >
+      <AdvancedMarker position={facility.position} title={facility.name}>
+        <Pin background="#1d4ed8" glyphColor="#ffffff" borderColor="#1e3a8a" />
+      </AdvancedMarker>
+    </GoogleMap>
+  );
+};
+
 export const FacilityLocationModal: React.FC<FacilityLocationModalProps> = ({
   facility,
   mapsApiKey,
   onClose
 }) => {
-  const apiStatus = useApiLoadingStatus();
-
   if (!facility) return null;
 
   return (
@@ -57,29 +93,15 @@ export const FacilityLocationModal: React.FC<FacilityLocationModalProps> = ({
               Location coordinates: {facility.position.lat.toFixed(4)},{' '}
               {facility.position.lng.toFixed(4)} ({facility.address}).
             </div>
-          ) : apiStatus === APILoadingStatus.FAILED || apiStatus === APILoadingStatus.AUTH_FAILURE ? (
-            <div className="flex h-full items-center justify-center px-6 text-center text-xs text-slate-600">
-              Unable to load map preview right now. Address: {facility.address}.
-            </div>
-          ) : apiStatus !== APILoadingStatus.LOADED ? (
-            <div className="flex h-full items-center justify-center text-xs text-slate-500">
-              Loading facility location...
-            </div>
           ) : (
-            <GoogleMap
-              defaultCenter={facility.position}
-              defaultZoom={15}
-              mapId="DEMO_MAP_ID"
-              gestureHandling="cooperative"
-              streetViewControl={false}
-              mapTypeControl={false}
-              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-              className="h-full w-full"
+            <APIProvider
+              apiKey={mapsApiKey}
+              libraries={['marker', 'maps']}
+              language="en"
+              region="IN"
             >
-              <AdvancedMarker position={facility.position} title={facility.name}>
-                <Pin background="#1d4ed8" glyphColor="#ffffff" borderColor="#1e3a8a" />
-              </AdvancedMarker>
-            </GoogleMap>
+              <FacilityMapViewport facility={facility} />
+            </APIProvider>
           )}
         </div>
 
