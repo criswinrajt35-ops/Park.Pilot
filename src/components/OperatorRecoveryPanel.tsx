@@ -331,9 +331,9 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
         <div className="space-y-3">
           {posture && !posture.adminEmailRecoveryConfigured && (
             <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-              {posture.adminEmailSetWithoutMailer
-                ? 'OPERATOR_ADMIN_EMAIL is set, but RESEND_API_KEY is missing in Secrets / Environment Variables so recovery emails cannot be sent yet.'
-                : 'Administrative email recovery requires OPERATOR_ADMIN_EMAIL and RESEND_API_KEY in Secrets / Environment Variables.'}
+              Email recovery is locked to the authorized operator Gmail. Add{' '}
+              <span className="font-mono font-semibold">RESEND_API_KEY</span> in Secrets /
+              Environment Variables so 6-digit recovery codes can be delivered.
             </div>
           )}
 

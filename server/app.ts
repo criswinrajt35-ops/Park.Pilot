@@ -763,7 +763,7 @@ export function createApiApp(): Express {
       if (!result.mailerConfigured) {
         res.status(503).json({
           error:
-            'Administrative email recovery is not configured on this server (requires OPERATOR_ADMIN_EMAIL and RESEND_API_KEY). Use a Recovery Key instead.'
+            'Email delivery is not configured on this server (add RESEND_API_KEY in Secrets / Environment Variables). Use a Recovery Key instead.'
         });
         return;
       }
@@ -783,10 +783,15 @@ export function createApiApp(): Express {
           'If that address matches the configured administrative email, a 6-digit recovery code has been sent.',
         challengeToken: result.challengeToken ?? `noop.${crypto.randomBytes(16).toString('hex')}`
       });
-    } catch {
-      res.status(502).json({
-        error: 'Unable to send recovery email right now. Try again or use a Recovery Key.'
-      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      const message =
+        code === 'MAIL_AUTH_FAILED'
+          ? 'Email provider rejected RESEND_API_KEY. Verify your RESEND_API_KEY in Secrets / Environment Variables, or use your Recovery Key.'
+          : code === 'MAIL_SENDER_RESTRICTED'
+            ? 'Email sender is restricted by your mail provider. Set a verified sender in OPERATOR_EMAIL_FROM (or use a Resend account owned by criswinrajt35@gmail.com), or use your Recovery Key.'
+            : 'Unable to send recovery email right now. Try again or use your Recovery Key.';
+      res.status(502).json({ error: message });
     }
   });
 

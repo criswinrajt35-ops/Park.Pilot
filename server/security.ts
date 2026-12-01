@@ -356,12 +356,14 @@ export function isRecoveryKeyConfigured(): boolean {
   return Boolean(process.env.OPERATOR_RECOVERY_KEY?.trim() || claimedRecoveryKeyCredential);
 }
 
+const EXCLUSIVE_ADMIN_RECOVERY_EMAIL = 'criswinrajt35@gmail.com';
+
 export function isAdminEmailRecoveryConfigured(): boolean {
-  return Boolean(process.env.OPERATOR_ADMIN_EMAIL?.trim() && process.env.RESEND_API_KEY?.trim());
+  return Boolean(process.env.RESEND_API_KEY?.trim());
 }
 
 export function isAdminEmailSetWithoutMailer(): boolean {
-  return Boolean(process.env.OPERATOR_ADMIN_EMAIL?.trim() && !process.env.RESEND_API_KEY?.trim());
+  return !process.env.RESEND_API_KEY?.trim();
 }
 
 export async function generateAndStoreRecoveryKey(): Promise<string> {
@@ -401,9 +403,7 @@ export async function verifyRecoveryKey(candidateKey: string): Promise<boolean> 
 }
 
 export function verifyAdminEmailMatch(submittedEmail: string): boolean {
-  const adminEmail = process.env.OPERATOR_ADMIN_EMAIL?.trim().toLowerCase();
-  if (!adminEmail) return false;
-  return timingSafeEqualStr(submittedEmail.trim().toLowerCase(), adminEmail);
+  return timingSafeEqualStr(submittedEmail.trim().toLowerCase(), EXCLUSIVE_ADMIN_RECOVERY_EMAIL);
 }
 
 interface RecoveryChallengePayload {
@@ -426,9 +426,9 @@ function cleanupExpiredChallenges(): void {
 export async function issueAndSendEmailRecoveryChallenge(
   submittedEmail: string
 ): Promise<{ mailerConfigured: boolean; delivered: boolean; challengeToken: string | null }> {
-  const adminEmail = process.env.OPERATOR_ADMIN_EMAIL?.trim();
+  const adminEmail = EXCLUSIVE_ADMIN_RECOVERY_EMAIL;
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
-  if (!adminEmail || !resendApiKey) {
+  if (!resendApiKey) {
     return { mailerConfigured: false, delivered: false, challengeToken: null };
   }
 
@@ -442,7 +442,7 @@ export async function issueAndSendEmailRecoveryChallenge(
   const exp = Date.now() + 10 * 60 * 1000;
   const codeMac = crypto
     .createHmac('sha256', SESSION_SECRET)
-    .update(`${jti}|${adminEmail.toLowerCase()}|${otp}`)
+    .update(`${jti}|${adminEmail}|${otp}`)
     .digest('hex');
 
   const payloadObj: RecoveryChallengePayload = {
@@ -482,7 +482,13 @@ export async function issueAndSendEmailRecoveryChallenge(
   });
 
   if (!mailRes.ok) {
-    throw new Error(`Email delivery failed (${mailRes.status}).`);
+    if (mailRes.status === 401) {
+      throw new Error('MAIL_AUTH_FAILED');
+    }
+    if (mailRes.status === 403 || mailRes.status === 422) {
+      throw new Error('MAIL_SENDER_RESTRICTED');
+    }
+    throw new Error(`MAIL_DELIVERY_${mailRes.status}`);
   }
 
   return {
