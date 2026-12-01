@@ -173,8 +173,12 @@ export function createApiApp(): Express {
   app.use(securityHeadersMiddleware);
   app.use(compression());
   app.use((req: Request, _res: Response, next: NextFunction) => {
-    if (req.body !== undefined && typeof req.body === 'object' && req.body !== null) {
-      (req as Request & { _body?: boolean })._body = true;
+    try {
+      if (req.body !== undefined && typeof req.body === 'object' && req.body !== null) {
+        (req as Request & { _body?: boolean })._body = true;
+      }
+    } catch {
+      // Ignore getter errors if body stream is not parsed yet
     }
     next();
   });
