@@ -8,9 +8,9 @@ import { AuditLogEntry, SecurityPosture } from '../src/shared/types';
 function resolveSigningKey(explicitEnv: string | undefined, purpose: string): string {
   const trimmedExplicit = explicitEnv?.trim();
   if (trimmedExplicit) return trimmedExplicit;
-  const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
-  if (envPasscode) {
-    return crypto.createHmac('sha256', envPasscode).update(purpose).digest('hex');
+  const envSecret = process.env.OPERATOR_PASSWORD?.trim() || process.env.OPERATOR_PASSCODE?.trim();
+  if (envSecret) {
+    return crypto.createHmac('sha256', envSecret).update(purpose).digest('hex');
   }
   const envRecovery = process.env.OPERATOR_RECOVERY_KEY?.trim();
   if (envRecovery) {
@@ -233,26 +233,55 @@ export const FacilityStatusUpdateSchema = z.object({
   status: z.enum(['open', 'restricted', 'full'])
 });
 
-export const OperatorClaimSchema = z.object({
-  passcode: z.string().min(8).max(128)
-});
+export const OperatorClaimSchema = z
+  .object({
+    email: z.string().trim().email().max(160),
+    password: z.string().max(128).optional(),
+    passcode: z.string().max(128).optional()
+  })
+  .refine(
+    (data) => {
+      const secret = (data.password ?? data.passcode ?? '').trim();
+      return secret.length >= 8 && secret.length <= 128;
+    },
+    { message: 'Portal password must be at least 8 characters.' }
+  );
 
-export const OperatorLoginSchema = z.object({
-  passcode: z.string().min(1).max(128)
-});
+export const OperatorLoginSchema = z
+  .object({
+    email: z.string().trim().email().max(160),
+    password: z.string().max(128).optional(),
+    passcode: z.string().max(128).optional()
+  })
+  .refine(
+    (data) => {
+      const secret = (data.password ?? data.passcode ?? '').trim();
+      return secret.length >= 1 && secret.length <= 128;
+    },
+    { message: 'Enter your operator Gmail ID and password.' }
+  );
 
 export const RecoveryEmailRequestSchema = z.object({
   email: z.string().trim().email().max(160)
 });
 
-export const RecoveryResetSchema = z.object({
-  method: z.enum(['recovery_key', 'email_code']),
-  recoveryKey: z.string().min(6).max(160).optional(),
-  email: z.string().trim().email().max(160).optional(),
-  resetCode: z.string().trim().min(6).max(32).optional(),
-  challengeToken: z.string().min(16).max(1024).optional(),
-  newPasscode: z.string().min(8).max(128)
-});
+export const RecoveryResetSchema = z
+  .object({
+    method: z.enum(['recovery_key', 'email_code']),
+    recoveryKey: z.string().min(6).max(160).optional(),
+    email: z.string().trim().email().max(160).optional(),
+    resetCode: z.string().trim().min(6).max(32).optional(),
+    challengeToken: z.string().min(16).max(1024).optional(),
+    newPassword: z.string().max(128).optional(),
+    newPasscode: z.string().max(128).optional()
+  })
+  .refine(
+    (data) => {
+      const secret = (data.newPassword ?? data.newPasscode ?? '').trim();
+      return secret.length >= 8 && secret.length <= 128;
+    },
+    { message: 'New portal password must be at least 8 characters.' }
+  );
 
 // HTTP Security Headers Middleware (AI Studio iframe-compatible CSP, camera allowed for operator QR scan)
 export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
@@ -344,10 +373,13 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export function getConfiguredEnvPassword(): string {
+  return process.env.OPERATOR_PASSWORD?.trim() || process.env.OPERATOR_PASSCODE?.trim() || '';
+}
+
 export function getAuthMode(): SecurityPosture['authMode'] {
   if (recoveredOperatorCredential) return 'recovered_override';
-  const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
-  if (envPasscode) return 'env_passcode';
+  if (getConfiguredEnvPassword()) return 'env_passcode';
   if (claimedOperatorCredential) return 'claimed_hash';
   return 'unclaimed';
 }
@@ -356,7 +388,7 @@ export function isRecoveryKeyConfigured(): boolean {
   return Boolean(process.env.OPERATOR_RECOVERY_KEY?.trim() || claimedRecoveryKeyCredential);
 }
 
-const EXCLUSIVE_ADMIN_RECOVERY_EMAIL = 'criswinrajt35@gmail.com';
+export const EXCLUSIVE_ADMIN_RECOVERY_EMAIL = 'criswinrajt35@gmail.com';
 
 export function isAdminEmailRecoveryConfigured(): boolean {
   return Boolean(process.env.RESEND_API_KEY?.trim());
@@ -469,9 +501,9 @@ export async function issueAndSendEmailRecoveryChallenge(
     body: JSON.stringify({
       from: fromAddress,
       to: [adminEmail],
-      subject: 'Park Pilot Operator Passcode Recovery Code',
+      subject: 'Park Pilot Operator Password Recovery Code',
       text: [
-        'A passcode reset was requested for the Park Pilot Operator Console.',
+        'A password reset was requested for the Park Pilot Operator Portal.',
         '',
         `One-time recovery code: ${otp}`,
         '',
@@ -561,15 +593,15 @@ export function verifyEmailRecoveryChallenge(
   return { ok: true, reason: 'Email recovery code verified.' };
 }
 
-export async function claimFirstRunOperator(passcode: string): Promise<boolean> {
-  if (process.env.OPERATOR_PASSCODE?.trim() || recoveredOperatorCredential) {
+export async function claimFirstRunOperator(password: string): Promise<boolean> {
+  if (getConfiguredEnvPassword() || recoveredOperatorCredential) {
     return false;
   }
   if (claimedOperatorCredential) {
     return false;
   }
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = await hashPasscode(passcode, salt);
+  const hash = await hashPasscode(password, salt);
   claimedOperatorCredential = {
     salt,
     hash,
@@ -578,16 +610,16 @@ export async function claimFirstRunOperator(passcode: string): Promise<boolean> 
   return true;
 }
 
-export async function applyRecoveredOperatorPasscode(newPasscode: string): Promise<void> {
+export async function applyRecoveredOperatorPasscode(newPassword: string): Promise<void> {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = await hashPasscode(newPasscode, salt);
+  const hash = await hashPasscode(newPassword, salt);
   const credential: OperatorCredential = {
     salt,
     hash,
     claimedAt: new Date().toISOString()
   };
 
-  if (process.env.OPERATOR_PASSCODE?.trim()) {
+  if (getConfiguredEnvPassword()) {
     recoveredOperatorCredential = credential;
   } else {
     recoveredOperatorCredential = null;
@@ -595,19 +627,19 @@ export async function applyRecoveredOperatorPasscode(newPasscode: string): Promi
   }
 }
 
-export async function verifyOperatorPasscode(passcode: string): Promise<boolean> {
-  const normalized = passcode.trim();
+export async function verifyOperatorPasscode(password: string): Promise<boolean> {
+  const normalized = password.trim();
 
   if (recoveredOperatorCredential) {
     const candidateHash = await hashPasscode(normalized, recoveredOperatorCredential.salt);
     if (timingSafeEqualStr(candidateHash, recoveredOperatorCredential.hash)) return true;
-    const exactHash = await hashPasscode(passcode, recoveredOperatorCredential.salt);
+    const exactHash = await hashPasscode(password, recoveredOperatorCredential.salt);
     return timingSafeEqualStr(exactHash, recoveredOperatorCredential.hash);
   }
 
-  const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
-  if (envPasscode) {
-    return timingSafeEqualStr(normalized, envPasscode) || timingSafeEqualStr(passcode, envPasscode);
+  const envSecret = getConfiguredEnvPassword();
+  if (envSecret) {
+    return timingSafeEqualStr(normalized, envSecret) || timingSafeEqualStr(password, envSecret);
   }
 
   if (!claimedOperatorCredential) {
@@ -617,7 +649,7 @@ export async function verifyOperatorPasscode(passcode: string): Promise<boolean>
   if (timingSafeEqualStr(candidateHash, claimedOperatorCredential.hash)) {
     return true;
   }
-  const exactHash = await hashPasscode(passcode, claimedOperatorCredential.salt);
+  const exactHash = await hashPasscode(password, claimedOperatorCredential.salt);
   return timingSafeEqualStr(exactHash, claimedOperatorCredential.hash);
 }
 

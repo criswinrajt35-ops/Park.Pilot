@@ -34,7 +34,8 @@ export type OperatorTab = 'gate' | 'bays' | 'ledger' | 'security';
 interface OperatorPortalViewProps {
   activeTab: OperatorTab;
   operatorToken: string | null;
-  onTokenChange: (token: string | null) => void;
+  operatorEmail: string | null;
+  onTokenChange: (token: string | null, email?: string | null) => void;
   onFacilitiesChanged: () => Promise<void>;
 }
 
@@ -48,12 +49,14 @@ const BOOKING_STATUS_TEXT: Record<BookingStatus, { label: string; className: str
 export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
   activeTab,
   operatorToken,
+  operatorEmail,
   onTokenChange,
   onFacilitiesChanged
 }) => {
   const [posture, setPosture] = useState<SecurityPosture | null>(null);
-  const [passcode, setPasscode] = useState('');
-  const [showPasscode, setShowPasscode] = useState(false);
+  const [emailInput, setEmailInput] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const [oneTimeRecoveryKey, setOneTimeRecoveryKey] = useState<string | null>(null);
@@ -392,6 +395,7 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
 
   async function parseAuthResponse(res: Response): Promise<{
     token?: string;
+    operatorEmail?: string;
     error?: string;
     code?: string;
     authMode?: SecurityPosture['authMode'];
@@ -404,6 +408,7 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
     try {
       return JSON.parse(raw) as {
         token?: string;
+        operatorEmail?: string;
         error?: string;
         code?: string;
         authMode?: SecurityPosture['authMode'];
@@ -424,15 +429,22 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
   async function handleOperatorLogin(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     setAuthError(null);
-    const cleanedPasscode = passcode.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-    if (!cleanedPasscode) {
-      setAuthError('Enter your operator passcode.');
+
+    const cleanedEmail = emailInput.replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toLowerCase();
+    const cleanedPassword = password.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+
+    if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+      setAuthError('Enter your authorized Operator Gmail ID.');
+      return;
+    }
+    if (!cleanedPassword) {
+      setAuthError('Enter your operator password.');
       return;
     }
 
     const isUnclaimed = posture?.authMode === 'unclaimed';
-    if (isUnclaimed && cleanedPasscode.length < 8) {
-      setAuthError('New operator passcode must be at least 8 characters.');
+    if (isUnclaimed && cleanedPassword.length < 8) {
+      setAuthError('New operator password must be at least 8 characters.');
       return;
     }
 
@@ -442,7 +454,7 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
       let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: cleanedPasscode })
+        body: JSON.stringify({ email: cleanedEmail, password: cleanedPassword })
       });
 
       // Handle claim/login mode mismatches cleanly if posture changed or had not loaded yet
@@ -451,21 +463,21 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
         res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passcode: cleanedPasscode })
+          body: JSON.stringify({ email: cleanedEmail, password: cleanedPassword })
         });
       } else if (endpoint === '/api/auth/login' && res.status === 409) {
         const check = await parseAuthResponse(res);
         if (check.code === 'UNCLAIMED') {
           await loadPosture();
-          if (cleanedPasscode.length < 8) {
-            setAuthError('No passcode is set yet. Create a first-run passcode (at least 8 characters).');
+          if (cleanedPassword.length < 8) {
+            setAuthError('No password is set yet. Create a first-run password (at least 8 characters).');
             return;
           }
           endpoint = '/api/auth/claim';
           res = await fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ passcode: cleanedPasscode })
+            body: JSON.stringify({ email: cleanedEmail, password: cleanedPassword })
           });
         } else {
           setAuthError(check.error || 'Authentication conflict.');
@@ -484,8 +496,8 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
         setOneTimeRecoveryKey(data.recoveryKey);
         setCopiedRecoveryKey(false);
       }
-      onTokenChange(data.token);
-      setPasscode('');
+      onTokenChange(data.token, data.operatorEmail ?? cleanedEmail);
+      setPassword('');
       void loadPosture();
     } catch {
       setAuthError('Network error while contacting authentication service.');
@@ -536,7 +548,13 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
   }, [activeBayFacility, bayFloor]);
 
   if (activeTab === 'security') {
-    return <SecurityAuditView operatorToken={operatorToken} onTokenChange={onTokenChange} />;
+    return (
+      <SecurityAuditView
+        operatorToken={operatorToken}
+        operatorEmail={operatorEmail}
+        onTokenChange={onTokenChange}
+      />
+    );
   }
 
   // Inline Operator Authentication Gate
@@ -547,11 +565,11 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
           {showRecovery ? (
             <OperatorRecoveryPanel
               posture={posture}
-              onRecovered={(token, notice) => {
+              onRecovered={(token, notice, email) => {
                 setShowRecovery(false);
                 setAuthError(null);
                 setRecoveryNotice(notice);
-                onTokenChange(token);
+                onTokenChange(token, email);
                 void loadPosture();
               }}
               onCancel={() => {
@@ -565,21 +583,43 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
                 <KeyRound className="h-5 w-5 text-blue-700" aria-hidden="true" />
                 <div>
                   <h1 className="text-lg font-bold text-slate-900">
-                    Parking Operator Console Sign-In
+                    Parking Operator Portal Sign-In
                   </h1>
                   <p className="text-xs text-slate-500">
                     {posture?.authMode === 'unclaimed'
-                      ? 'First-run setup: claim an operator passcode (min 8 chars) to unlock the QR gate scanner and bay controls.'
-                      : 'Enter your operator passcode to verify driver QR passes and manage facility bays.'}
+                      ? 'First-run setup: enter your authorized Operator Gmail ID and create a password (min 8 chars) to unlock the QR gate scanner and bay controls.'
+                      : 'Sign in with your authorized Operator Gmail ID and password to verify driver QR passes and manage facility bays.'}
                   </p>
                 </div>
               </div>
 
               <form noValidate onSubmit={(e) => void handleOperatorLogin(e)} className="space-y-3">
                 <div>
+                  <label htmlFor="op-email" className="block text-xs font-medium text-slate-700">
+                    Operator Gmail ID
+                  </label>
+                  <input
+                    id="op-email"
+                    type="email"
+                    inputMode="email"
+                    required
+                    maxLength={160}
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    enterKeyHint="next"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="operator@gmail.com"
+                    className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+
+                <div>
                   <div className="flex items-center justify-between">
-                    <label htmlFor="op-passcode" className="block text-xs font-medium text-slate-700">
-                      {posture?.authMode === 'unclaimed' ? 'Create Operator Passcode' : 'Operator Passcode'}
+                    <label htmlFor="op-password" className="block text-xs font-medium text-slate-700">
+                      {posture?.authMode === 'unclaimed' ? 'Create Password' : 'Password'}
                     </label>
                     {posture?.authMode !== 'unclaimed' && (
                       <button
@@ -590,38 +630,38 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
                         }}
                         className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
                       >
-                        Forgot passcode?
+                        Forgot password?
                       </button>
                     )}
                   </div>
                   <div className="relative mt-1">
                     <input
-                      id="op-passcode"
-                      type={showPasscode ? 'text' : 'password'}
+                      id="op-password"
+                      type={showPassword ? 'text' : 'password'}
                       required
                       minLength={posture?.authMode === 'unclaimed' ? 8 : 1}
                       maxLength={128}
-                      autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'off'}
+                      autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'current-password'}
                       autoCapitalize="none"
                       autoCorrect="off"
                       spellCheck={false}
                       enterKeyHint="go"
-                      value={passcode}
-                      onChange={(e) => setPasscode(e.target.value)}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
                       placeholder={
                         posture?.authMode === 'unclaimed'
                           ? 'Minimum 8 characters...'
-                          : 'Enter operator passcode...'
+                          : 'Enter your password...'
                       }
                       className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                     <button
                       type="button"
-                      onClick={() => setShowPasscode((prev) => !prev)}
-                      aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
                       className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
                     >
-                      {showPasscode ? (
+                      {showPassword ? (
                         <EyeOff className="h-4 w-4" aria-hidden="true" />
                       ) : (
                         <Eye className="h-4 w-4" aria-hidden="true" />
@@ -644,19 +684,19 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
                   {authBusy
                     ? 'Authenticating...'
                     : posture?.authMode === 'unclaimed'
-                      ? 'Claim Operator Console'
-                      : 'Unlock Operator Console'}
+                      ? 'Claim Operator Portal'
+                      : 'Sign In to Operator Portal'}
                 </button>
 
                 <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
                   {posture?.authMode === 'recovered_override'
-                    ? 'Active mode: Passcode was reset via recovery in this session. Update OPERATOR_PASSCODE in Secrets / Environment Variables if you want it persisted across restarts.'
+                    ? 'Active mode: Operator password was reset via recovery for this session. Update OPERATOR_PASSWORD in Secrets / Environment Variables to persist it across restarts.'
                     : posture?.authMode === 'env_passcode'
-                      ? 'Active mode: Server OPERATOR_PASSCODE secret is set. Sign in, or use Forgot passcode? with your recovery key or admin email.'
+                      ? 'Active mode: Server operator password secret is set. Sign in with your authorized Gmail ID and password, or use Forgot password? to reset.'
                       : posture?.authMode === 'claimed_hash'
-                        ? 'Active mode: First-run passcode is claimed for this running server.'
+                        ? 'Active mode: Operator Gmail ID and password are active for this running server.'
                         : posture?.authMode === 'unclaimed'
-                          ? 'Active mode: First-run setup. Choose an 8+ character passcode (a backup recovery key will be generated automatically).'
+                          ? 'Active mode: First-run setup. Sign in with your authorized Gmail ID and an 8+ character password (a backup recovery key will be generated automatically).'
                           : 'Checking server authentication mode...'}
                 </div>
               </form>
@@ -669,12 +709,32 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
 
   return (
     <div className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs">
+        <div className="flex items-center gap-2 text-slate-600">
+          <span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" />
+          <span>
+            Signed in:{' '}
+            <span className="font-mono font-semibold text-slate-900">
+              {operatorEmail || 'Authorized Operator'}
+            </span>
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => onTokenChange(null, null)}
+          className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+        >
+          <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+          Sign Out
+        </button>
+      </div>
+
       {oneTimeRecoveryKey && (
         <div className="flex flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50 p-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="space-y-1 text-xs text-amber-950">
             <p className="font-semibold">Save your one-time Operator Recovery Key</p>
             <p className="text-amber-900">
-              Keep this key somewhere safe in case you forget your passcode (shown only once):
+              Keep this key somewhere safe in case you forget your password (shown only once):
             </p>
             <p className="inline-block rounded border border-amber-200 bg-white px-2.5 py-1 font-mono text-xs font-bold text-slate-900">
               {oneTimeRecoveryKey}

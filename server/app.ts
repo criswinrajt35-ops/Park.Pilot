@@ -5,6 +5,7 @@ import { INITIAL_FACILITIES } from './data';
 import {
   BookingCancelSchema,
   BookingCreateSchema,
+  EXCLUSIVE_ADMIN_RECOVERY_EMAIL,
   FacilityStatusUpdateSchema,
   OperatorClaimSchema,
   OperatorGateActionSchema,
@@ -20,6 +21,7 @@ import {
   generateAndStoreRecoveryKey,
   getAuditLogEntries,
   getAuthMode,
+  getConfiguredEnvPassword,
   getSecurityPosture,
   isRecoveryKeyConfigured,
   issueAndSendEmailRecoveryChallenge,
@@ -29,6 +31,7 @@ import {
   sanitizeText,
   securityHeadersMiddleware,
   signQrPayload,
+  verifyAdminEmailMatch,
   verifyAuditChain,
   verifyBearerToken,
   verifyEmailRecoveryChallenge,
@@ -677,38 +680,63 @@ export function createApiApp(): Express {
   app.post('/api/auth/claim', authLimiter, async (req, res) => {
     const parsed = OperatorClaimSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'New operator passcode must be at least 8 characters.' });
+      res.status(400).json({
+        error:
+          parsed.error.issues[0]?.message ||
+          'Enter your authorized operator Gmail ID and a password (min 8 characters).'
+      });
       return;
     }
 
     const mode = getAuthMode();
     if (mode !== 'unclaimed') {
-      res.status(409).json({ error: 'Operator access is already configured.', authMode: mode });
+      res.status(409).json({ error: 'Operator portal is already configured.', authMode: mode });
       return;
     }
 
-    const claimed = await claimFirstRunOperator(parsed.data.passcode);
+    const emailNormalized = parsed.data.email.trim().toLowerCase();
+    if (!verifyAdminEmailMatch(emailNormalized)) {
+      appendAuditLog(
+        'auth_failure',
+        `client:${req.ip || 'unknown'}`,
+        'blocked',
+        'Rejected operator portal claim from unauthorized email address.'
+      );
+      res.status(403).json({
+        error: 'This Gmail ID is not authorized to access the Parking Operator portal.'
+      });
+      return;
+    }
+
+    const secret = (parsed.data.password ?? parsed.data.passcode ?? '').trim();
+    const claimed = await claimFirstRunOperator(secret);
     if (!claimed) {
-      res.status(409).json({ error: 'Unable to claim operator access.', authMode: getAuthMode() });
+      res.status(409).json({ error: 'Unable to claim operator portal.', authMode: getAuthMode() });
       return;
     }
 
     const recoveryKey = await generateAndStoreRecoveryKey();
-    const { token, expiresAt } = issueBearerToken('operator:primary');
+    const { token, expiresAt } = issueBearerToken(emailNormalized);
     appendAuditLog(
       'operator_claimed',
-      'operator:primary',
+      emailNormalized,
       'allowed',
-      'First-run operator passcode claimed and one-time recovery key generated.'
+      'First-run operator Gmail and password claimed and one-time recovery key generated.'
     );
-    res.status(201).json({ token, expiresAt, authMode: getAuthMode(), recoveryKey });
+    res.status(201).json({
+      token,
+      expiresAt,
+      authMode: getAuthMode(),
+      recoveryKey,
+      operatorEmail: emailNormalized
+    });
   });
 
   app.post('/api/auth/login', authLimiter, async (req, res) => {
     const mode = getAuthMode();
     if (mode === 'unclaimed') {
       res.status(409).json({
-        error: 'No operator passcode is set yet. Create a first-run passcode to unlock.',
+        error: 'No operator password is set yet. Enter your Gmail ID and create a password to unlock.',
         code: 'UNCLAIMED',
         authMode: mode
       });
@@ -717,36 +745,40 @@ export function createApiApp(): Express {
 
     const parsed = OperatorLoginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Enter your operator passcode to sign in.' });
+      res.status(400).json({ error: 'Enter your operator Gmail ID and password to sign in.' });
       return;
     }
 
-    const valid = await verifyOperatorPasscode(parsed.data.passcode);
-    if (!valid) {
+    const emailNormalized = parsed.data.email.trim().toLowerCase();
+    const secret = parsed.data.password ?? parsed.data.passcode ?? '';
+    const emailValid = verifyAdminEmailMatch(emailNormalized);
+    const passwordValid = await verifyOperatorPasscode(secret);
+
+    if (!emailValid || !passwordValid) {
       appendAuditLog(
         'auth_failure',
         `client:${req.ip || 'unknown'}`,
         'blocked',
-        'Invalid operator passcode attempt rejected.'
+        'Invalid operator Gmail ID or password attempt rejected.'
       );
       res.status(401).json({
         error:
           mode === 'env_passcode'
-            ? 'Incorrect passcode. Check the OPERATOR_PASSCODE configured in Secrets / Environment Variables.'
-            : 'Incorrect operator passcode.',
+            ? 'Invalid Gmail ID or password. Verify your authorized Gmail ID and configured server password secret.'
+            : 'Invalid Gmail ID or password.',
         authMode: mode
       });
       return;
     }
 
-    const { token, expiresAt } = issueBearerToken('operator:primary');
+    const { token, expiresAt } = issueBearerToken(emailNormalized);
     appendAuditLog(
       'auth_success',
-      'operator:primary',
+      emailNormalized,
       'allowed',
-      'Operator session established via HMAC-SHA256 Bearer token.'
+      'Operator session established via Gmail ID and HMAC-SHA256 Bearer token.'
     );
-    res.json({ token, expiresAt, authMode: mode });
+    res.json({ token, expiresAt, authMode: mode, operatorEmail: emailNormalized });
   });
 
   app.post('/api/auth/recovery-key/rotate', authLimiter, requireOperatorAuth, async (_req, res) => {
@@ -809,7 +841,7 @@ export function createApiApp(): Express {
     const parsed = RecoveryResetSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Check your recovery credentials and new passcode (min 8 characters).'
+        error: parsed.error.issues[0]?.message || 'Check your recovery credentials and new password (min 8 characters).'
       });
       return;
     }
@@ -857,14 +889,15 @@ export function createApiApp(): Express {
       }
     }
 
-    await applyRecoveredOperatorPasscode(input.newPasscode);
-    const { token, expiresAt } = issueBearerToken('operator:primary');
+    const newSecret = (input.newPassword ?? input.newPasscode ?? '').trim();
+    await applyRecoveredOperatorPasscode(newSecret);
+    const { token, expiresAt } = issueBearerToken(EXCLUSIVE_ADMIN_RECOVERY_EMAIL);
     const authMode = getAuthMode();
     appendAuditLog(
       'passcode_reset',
-      'operator:primary',
+      EXCLUSIVE_ADMIN_RECOVERY_EMAIL,
       'allowed',
-      `Operator passcode reset via ${input.method === 'recovery_key' ? 'recovery key' : 'administrative email code'}.`
+      `Operator password reset via ${input.method === 'recovery_key' ? 'recovery key' : 'administrative email code'}.`
     );
 
     res.setHeader('Cache-Control', 'no-store');
@@ -872,7 +905,8 @@ export function createApiApp(): Express {
       token,
       expiresAt,
       authMode,
-      envOverrideActive: Boolean(process.env.OPERATOR_PASSCODE?.trim())
+      operatorEmail: EXCLUSIVE_ADMIN_RECOVERY_EMAIL,
+      envOverrideActive: Boolean(getConfiguredEnvPassword())
     });
   });
 

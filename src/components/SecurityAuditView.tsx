@@ -5,18 +5,21 @@ import { OperatorRecoveryPanel } from './OperatorRecoveryPanel';
 
 interface SecurityAuditViewProps {
   operatorToken: string | null;
-  onTokenChange: (token: string | null) => void;
+  operatorEmail?: string | null;
+  onTokenChange: (token: string | null, email?: string | null) => void;
 }
 
 export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
   operatorToken,
+  operatorEmail,
   onTokenChange
 }) => {
   const [posture, setPosture] = useState<SecurityPosture | null>(null);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [chainVerified, setChainVerified] = useState<boolean>(true);
-  const [passcode, setPasscode] = useState('');
-  const [showPasscode, setShowPasscode] = useState(false);
+  const [emailInput, setEmailInput] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
@@ -65,6 +68,7 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
 
   async function parseAuthResponse(res: Response): Promise<{
     token?: string;
+    operatorEmail?: string;
     error?: string;
     code?: string;
     authMode?: SecurityPosture['authMode'];
@@ -77,6 +81,7 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
     try {
       return JSON.parse(raw) as {
         token?: string;
+        operatorEmail?: string;
         error?: string;
         code?: string;
         authMode?: SecurityPosture['authMode'];
@@ -126,15 +131,21 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
     e.preventDefault();
     setAuthError(null);
     setAuthMessage(null);
-    const cleaned = passcode.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-    if (!cleaned) {
-      setAuthError('Enter your operator passcode.');
+    const cleanedEmail = emailInput.replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toLowerCase();
+    const cleanedPassword = password.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+
+    if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+      setAuthError('Enter your authorized Operator Gmail ID.');
+      return;
+    }
+    if (!cleanedPassword) {
+      setAuthError('Enter your operator password.');
       return;
     }
 
     const isUnclaimed = posture?.authMode === 'unclaimed';
-    if (isUnclaimed && cleaned.length < 8) {
-      setAuthError('New operator passcode must be at least 8 characters.');
+    if (isUnclaimed && cleanedPassword.length < 8) {
+      setAuthError('New operator password must be at least 8 characters.');
       return;
     }
 
@@ -144,28 +155,28 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
       let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: cleaned })
+        body: JSON.stringify({ email: cleanedEmail, password: cleanedPassword })
       });
       if (endpoint === '/api/auth/claim' && res.status === 409) {
         endpoint = '/api/auth/login';
         res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passcode: cleaned })
+          body: JSON.stringify({ email: cleanedEmail, password: cleanedPassword })
         });
       } else if (endpoint === '/api/auth/login' && res.status === 409) {
         const check = await parseAuthResponse(res);
         if (check.code === 'UNCLAIMED') {
           void loadPostureAndAudit();
-          if (cleaned.length < 8) {
-            setAuthError('No passcode is set yet. Create a first-run passcode (at least 8 characters).');
+          if (cleanedPassword.length < 8) {
+            setAuthError('No password is set yet. Create a first-run password (at least 8 characters).');
             return;
           }
           endpoint = '/api/auth/claim';
           res = await fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ passcode: cleaned })
+            body: JSON.stringify({ email: cleanedEmail, password: cleanedPassword })
           });
         } else {
           setAuthError(check.error || 'Authentication conflict.');
@@ -183,11 +194,11 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
         setGeneratedRecoveryKey(data.recoveryKey);
         setCopiedKey(false);
       }
-      onTokenChange(data.token);
-      setPasscode('');
+      onTokenChange(data.token, data.operatorEmail ?? cleanedEmail);
+      setPassword('');
       setAuthMessage(
         endpoint === '/api/auth/claim'
-          ? 'Operator passcode claimed and session token issued in memory.'
+          ? 'Operator credentials claimed and session token issued in memory.'
           : 'Operator session authenticated.'
       );
     } catch {
@@ -236,9 +247,16 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
 
           {operatorToken ? (
             <div className="space-y-3">
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
-                Signed HMAC-SHA256 Bearer token held strictly in React memory (never persisted to
-                browser storage). QR verification, gate check-in/out, and bay overrides are unlocked.
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 space-y-1">
+                {operatorEmail && (
+                  <p className="font-semibold">
+                    Account: <span className="font-mono">{operatorEmail}</span>
+                  </p>
+                )}
+                <p>
+                  Signed HMAC-SHA256 Bearer token held strictly in React memory (never persisted to
+                  browser storage). QR verification, gate check-in/out, and bay overrides are unlocked.
+                </p>
               </div>
 
               {authMessage && (
@@ -249,7 +267,7 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
 
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-800">Passcode Recovery Setup</span>
+                  <span className="font-semibold text-slate-800">Password Recovery Setup</span>
                   <span
                     className={`font-medium ${
                       posture?.recoveryKeyConfigured || posture?.adminEmailRecoveryConfigured
@@ -312,7 +330,7 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  onTokenChange(null);
+                  onTokenChange(null, null);
                   setGeneratedRecoveryKey(null);
                   setAuthMessage('Operator session cleared from memory.');
                 }}
@@ -324,11 +342,11 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
           ) : showRecovery ? (
             <OperatorRecoveryPanel
               posture={posture}
-              onRecovered={(token, notice) => {
+              onRecovered={(token, notice, email) => {
                 setShowRecovery(false);
                 setAuthError(null);
                 setAuthMessage(notice);
-                onTokenChange(token);
+                onTokenChange(token, email);
                 void loadPostureAndAudit();
               }}
               onCancel={() => {
@@ -340,18 +358,40 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
             <form noValidate onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
               <p className="text-xs text-slate-600">
                 {posture?.authMode === 'unclaimed'
-                  ? 'No operator passcode is set yet. Claim first-run operator access below (hashed with scrypt on the server).'
+                  ? 'First-run setup: sign in with your authorized Operator Gmail ID and set a password (hashed with scrypt on the server).'
                   : posture?.authMode === 'env_passcode'
-                    ? 'Server OPERATOR_PASSCODE secret is active. Enter your configured passcode or use Forgot passcode? below.'
-                    : 'Enter the operator passcode to unlock QR gate verification and audit logs.'}
+                    ? 'Server operator password secret is active. Sign in with your authorized Gmail ID and password, or use Forgot password? below.'
+                    : 'Sign in with your authorized Operator Gmail ID and password to unlock QR gate verification and audit logs.'}
               </p>
 
               <div>
+                <label htmlFor="sec-op-email" className="block text-xs font-medium text-slate-700">
+                  Operator Gmail ID
+                </label>
+                <input
+                  id="sec-op-email"
+                  type="email"
+                  inputMode="email"
+                  required
+                  maxLength={160}
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  enterKeyHint="next"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="operator@gmail.com"
+                  className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+
+              <div>
                 <div className="flex items-center justify-between">
-                  <label className="block text-xs font-medium text-slate-700">
+                  <label htmlFor="sec-op-password" className="block text-xs font-medium text-slate-700">
                     {posture?.authMode === 'unclaimed'
-                      ? 'Set Operator Passcode (min 8 chars)'
-                      : 'Operator Passcode'}
+                      ? 'Create Password (min 8 chars)'
+                      : 'Password'}
                   </label>
                   {posture?.authMode !== 'unclaimed' && (
                     <button
@@ -362,33 +402,38 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
                       }}
                       className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
                     >
-                      Forgot passcode?
+                      Forgot password?
                     </button>
                   )}
                 </div>
                 <div className="relative mt-1">
                   <input
-                    type={showPasscode ? 'text' : 'password'}
+                    id="sec-op-password"
+                    type={showPassword ? 'text' : 'password'}
                     required
                     minLength={posture?.authMode === 'unclaimed' ? 8 : 1}
                     maxLength={128}
-                    autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'off'}
+                    autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'current-password'}
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
                     enterKeyHint="go"
-                    value={passcode}
-                    onChange={(e) => setPasscode(e.target.value)}
-                    placeholder="Enter passcode..."
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={
+                      posture?.authMode === 'unclaimed'
+                        ? 'Minimum 8 characters...'
+                        : 'Enter password...'
+                    }
                     className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowPasscode((prev) => !prev)}
-                    aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
                   >
-                    {showPasscode ? (
+                    {showPassword ? (
                       <EyeOff className="h-4 w-4" aria-hidden="true" />
                     ) : (
                       <Eye className="h-4 w-4" aria-hidden="true" />
@@ -515,8 +560,8 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
               Operator Authentication Required
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Claim or sign in with the operator passcode above to inspect the live SHA-256 audit
-              chain.
+              Claim or sign in with your Operator Gmail ID and password above to inspect the live
+              SHA-256 audit chain.
             </p>
           </div>
         ) : auditEntries.length === 0 ? (

@@ -4,7 +4,7 @@ import { SecurityPosture } from '../shared/types';
 
 interface OperatorRecoveryPanelProps {
   posture: SecurityPosture | null;
-  onRecovered: (token: string, notice: string) => void;
+  onRecovered: (token: string, notice: string, email?: string) => void;
   onCancel: () => void;
 }
 
@@ -31,10 +31,10 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
   const [resetCode, setResetCode] = useState('');
   const [emailInfo, setEmailInfo] = useState<string | null>(null);
 
-  // Shared new passcode state
-  const [newPasscode, setNewPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
-  const [showNewPasscode, setShowNewPasscode] = useState(false);
+  // Shared new password state
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,7 +69,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
 
     const trimmedEmail = adminEmail.trim();
     if (!trimmedEmail || !trimmedEmail.includes('@')) {
-      setError('Enter a valid administrative email address.');
+      setError('Enter your authorized operator Gmail ID.');
       return;
     }
 
@@ -88,7 +88,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
       setChallengeToken(data.challengeToken);
       setEmailInfo(
         data.message ||
-          'If that address matches the configured administrative email, a 6-digit recovery code has been sent.'
+          'If that Gmail ID matches the authorized operator account, a 6-digit recovery code has been sent.'
       );
     } catch {
       setError('Network error while contacting recovery service.');
@@ -101,14 +101,14 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
     e.preventDefault();
     setError(null);
 
-    const cleanedNew = newPasscode.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-    const cleanedConfirm = confirmPasscode.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    const cleanedNew = newPassword.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    const cleanedConfirm = confirmPassword.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
     if (cleanedNew.length < 8) {
-      setError('New operator passcode must be at least 8 characters.');
+      setError('New password must be at least 8 characters.');
       return;
     }
     if (cleanedNew !== cleanedConfirm) {
-      setError('New passcode and confirmation do not match.');
+      setError('New password and confirmation do not match.');
       return;
     }
 
@@ -120,7 +120,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
       }
     } else {
       if (!challengeToken || !adminEmail.trim() || resetCode.trim().length < 6) {
-        setError('Request a recovery code and enter the 6-digit code sent to your admin email.');
+        setError('Request a recovery code and enter the 6-digit code sent to your Gmail.');
         return;
       }
     }
@@ -132,14 +132,14 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
           ? {
               method: 'recovery_key',
               recoveryKey: recoveryKey.replace(/[\u200B-\u200D\uFEFF]/g, '').trim(),
-              newPasscode: cleanedNew
+              newPassword: cleanedNew
             }
           : {
               method: 'email_code',
               email: adminEmail.trim(),
               resetCode: resetCode.trim(),
               challengeToken,
-              newPasscode: cleanedNew
+              newPassword: cleanedNew
             };
 
       const res = await fetch('/api/auth/recover/reset', {
@@ -148,19 +148,23 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
         body: JSON.stringify(payload)
       });
 
-      const data = await parseResponse<{ token?: string; envOverrideActive?: boolean }>(res);
+      const data = await parseResponse<{
+        token?: string;
+        operatorEmail?: string;
+        envOverrideActive?: boolean;
+      }>(res);
       if (!res.ok || !data.token) {
-        setError(data.error || `Passcode reset failed (HTTP ${res.status}).`);
+        setError(data.error || `Password reset failed (HTTP ${res.status}).`);
         return;
       }
 
       const notice = data.envOverrideActive
-        ? 'Passcode reset for this running server session. Also update OPERATOR_PASSCODE in Secrets / Environment Variables so it persists after future restarts.'
-        : 'Operator passcode reset successfully and signed in.';
+        ? 'Portal password reset for this running server session. Also update OPERATOR_PASSWORD (or OPERATOR_PASSCODE) in Secrets / Environment Variables so it persists across restarts.'
+        : 'Operator password reset successfully and signed in.';
 
-      onRecovered(data.token, notice);
+      onRecovered(data.token, notice, data.operatorEmail);
     } catch {
-      setError('Network error while resetting operator passcode.');
+      setError('Network error while resetting operator password.');
     } finally {
       setBusy(false);
     }
@@ -170,9 +174,9 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
         <div>
-          <h2 className="text-base font-bold text-slate-900">Recover Operator Passcode</h2>
+          <h2 className="text-base font-bold text-slate-900">Recover Operator Password</h2>
           <p className="text-xs text-slate-500">
-            Verify with a recovery key or an administrative email reset code.
+            Verify with a recovery key or an authorized Gmail reset code.
           </p>
         </div>
         <button
@@ -223,7 +227,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
           }`}
         >
           <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-          Admin Email
+          Operator Gmail
         </button>
       </div>
 
@@ -272,28 +276,28 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
 
           <div>
             <label htmlFor="rec-new-pass" className="block text-xs font-medium text-slate-700">
-              New Operator Passcode (min 8 chars)
+              New Password (min 8 chars)
             </label>
             <div className="relative mt-1">
               <input
                 id="rec-new-pass"
-                type={showNewPasscode ? 'text' : 'password'}
+                type={showNewPassword ? 'text' : 'password'}
                 autoComplete="new-password"
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
-                value={newPasscode}
-                onChange={(e) => setNewPasscode(e.target.value)}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
                 placeholder="Minimum 8 characters..."
                 className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
               />
               <button
                 type="button"
-                onClick={() => setShowNewPasscode((prev) => !prev)}
-                aria-label={showNewPasscode ? 'Hide new passcode' : 'Show new passcode'}
+                onClick={() => setShowNewPassword((prev) => !prev)}
+                aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
               >
-                {showNewPasscode ? (
+                {showNewPassword ? (
                   <EyeOff className="h-4 w-4" aria-hidden="true" />
                 ) : (
                   <Eye className="h-4 w-4" aria-hidden="true" />
@@ -304,18 +308,18 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
 
           <div>
             <label htmlFor="rec-confirm-pass" className="block text-xs font-medium text-slate-700">
-              Confirm New Passcode
+              Confirm New Password
             </label>
             <input
               id="rec-confirm-pass"
-              type={showNewPasscode ? 'text' : 'password'}
+              type={showNewPassword ? 'text' : 'password'}
               autoComplete="new-password"
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
-              value={confirmPasscode}
-              onChange={(e) => setConfirmPasscode(e.target.value)}
-              placeholder="Re-enter new passcode..."
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Re-enter new password..."
               className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
             />
           </div>
@@ -331,7 +335,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
             disabled={busy}
             className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
           >
-            {busy ? 'Resetting Passcode...' : 'Verify Recovery Key & Reset Passcode'}
+            {busy ? 'Resetting Password...' : 'Verify Recovery Key & Reset Password'}
           </button>
         </form>
       )}
@@ -349,19 +353,20 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
           <form noValidate onSubmit={(e) => void handleRequestEmailCode(e)} className="space-y-2.5">
             <div>
               <label htmlFor="rec-admin-email" className="block text-xs font-medium text-slate-700">
-                Administrative Email Address
+                Operator Gmail ID
               </label>
               <div className="mt-1 flex gap-2">
                 <input
                   id="rec-admin-email"
                   type="email"
+                  inputMode="email"
                   autoComplete="email"
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
                   value={adminEmail}
                   onChange={(e) => setAdminEmail(e.target.value)}
-                  placeholder="admin@company.com"
+                  placeholder="operator@gmail.com"
                   className="h-10 flex-1 rounded-md border border-slate-300 px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                 />
                 <button
@@ -383,7 +388,11 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
           )}
 
           {challengeToken && (
-            <form noValidate onSubmit={(e) => void handleResetSubmit(e)} className="space-y-3 border-t border-slate-100 pt-3">
+            <form
+              noValidate
+              onSubmit={(e) => void handleResetSubmit(e)}
+              className="space-y-3 border-t border-slate-100 pt-3"
+            >
               <div>
                 <label htmlFor="rec-email-code" className="block text-xs font-medium text-slate-700">
                   6-Digit Recovery Code
@@ -396,35 +405,35 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
                   maxLength={12}
                   value={resetCode}
                   onChange={(e) => setResetCode(e.target.value)}
-                  placeholder="Enter 6-digit code from email"
+                  placeholder="Enter 6-digit code from Gmail"
                   className="mt-1 h-10 w-full rounded-md border border-slate-300 px-3 font-mono text-sm tracking-widest text-slate-900 focus:border-blue-600 focus:outline-none"
                 />
               </div>
 
               <div>
                 <label htmlFor="rec-email-new-pass" className="block text-xs font-medium text-slate-700">
-                  New Operator Passcode (min 8 chars)
+                  New Password (min 8 chars)
                 </label>
                 <div className="relative mt-1">
                   <input
                     id="rec-email-new-pass"
-                    type={showNewPasscode ? 'text' : 'password'}
+                    type={showNewPassword ? 'text' : 'password'}
                     autoComplete="new-password"
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    value={newPasscode}
-                    onChange={(e) => setNewPasscode(e.target.value)}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="Minimum 8 characters..."
                     className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowNewPasscode((prev) => !prev)}
-                    aria-label={showNewPasscode ? 'Hide new passcode' : 'Show new passcode'}
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
                     className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
                   >
-                    {showNewPasscode ? (
+                    {showNewPassword ? (
                       <EyeOff className="h-4 w-4" aria-hidden="true" />
                     ) : (
                       <Eye className="h-4 w-4" aria-hidden="true" />
@@ -434,19 +443,22 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
               </div>
 
               <div>
-                <label htmlFor="rec-email-confirm-pass" className="block text-xs font-medium text-slate-700">
-                  Confirm New Passcode
+                <label
+                  htmlFor="rec-email-confirm-pass"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Confirm New Password
                 </label>
                 <input
                   id="rec-email-confirm-pass"
-                  type={showNewPasscode ? 'text' : 'password'}
+                  type={showNewPassword ? 'text' : 'password'}
                   autoComplete="new-password"
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  value={confirmPasscode}
-                  onChange={(e) => setConfirmPasscode(e.target.value)}
-                  placeholder="Re-enter new passcode..."
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password..."
                   className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                 />
               </div>
@@ -456,7 +468,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
                 disabled={busy}
                 className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
-                {busy ? 'Resetting Passcode...' : 'Verify Code & Reset Passcode'}
+                {busy ? 'Resetting Password...' : 'Verify Code & Reset Password'}
               </button>
             </form>
           )}

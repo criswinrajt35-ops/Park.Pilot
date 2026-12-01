@@ -26,6 +26,7 @@ export default function App() {
 
   // Operator Bearer Token kept strictly in React memory (never localStorage/sessionStorage)
   const [operatorToken, setOperatorToken] = useState<string | null>(null);
+  const [operatorEmail, setOperatorEmail] = useState<string | null>(null);
 
   // Secondary optional facility map modal
   const [mapFacility, setMapFacility] = useState<ParkingFacility | null>(null);
@@ -308,7 +309,11 @@ export default function App() {
           <OperatorPortalView
             activeTab={operatorTab}
             operatorToken={operatorToken}
-            onTokenChange={setOperatorToken}
+            operatorEmail={operatorEmail}
+            onTokenChange={(token, email) => {
+              setOperatorToken(token);
+              setOperatorEmail(token ? (email ?? operatorEmail) : null);
+            }}
             onFacilitiesChanged={fetchFacilities}
           />
         )}
