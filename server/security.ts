@@ -12,6 +12,10 @@ function resolveSigningKey(explicitEnv: string | undefined, purpose: string): st
   if (envPasscode) {
     return crypto.createHmac('sha256', envPasscode).update(purpose).digest('hex');
   }
+  const envRecovery = process.env.OPERATOR_RECOVERY_KEY?.trim();
+  if (envRecovery) {
+    return crypto.createHmac('sha256', envRecovery).update(purpose).digest('hex');
+  }
   return crypto.randomBytes(32).toString('hex');
 }
 
@@ -25,6 +29,10 @@ interface OperatorCredential {
 }
 
 let claimedOperatorCredential: OperatorCredential | null = null;
+let recoveredOperatorCredential: OperatorCredential | null = null;
+let claimedRecoveryKeyCredential: OperatorCredential | null = null;
+const usedRecoveryChallenges = new Map<string, number>();
+const failedChallengeAttempts = new Map<string, number>();
 let blockedRequestsCount = 0;
 
 // Tamper-evident SHA-256 hash-chained audit log
@@ -225,8 +233,25 @@ export const FacilityStatusUpdateSchema = z.object({
   status: z.enum(['open', 'restricted', 'full'])
 });
 
-export const OperatorAuthSchema = z.object({
+export const OperatorClaimSchema = z.object({
   passcode: z.string().min(8).max(128)
+});
+
+export const OperatorLoginSchema = z.object({
+  passcode: z.string().min(1).max(128)
+});
+
+export const RecoveryEmailRequestSchema = z.object({
+  email: z.string().trim().email().max(160)
+});
+
+export const RecoveryResetSchema = z.object({
+  method: z.enum(['recovery_key', 'email_code']),
+  recoveryKey: z.string().min(6).max(160).optional(),
+  email: z.string().trim().email().max(160).optional(),
+  resetCode: z.string().trim().min(6).max(32).optional(),
+  challengeToken: z.string().min(16).max(1024).optional(),
+  newPasscode: z.string().min(8).max(128)
 });
 
 // HTTP Security Headers Middleware (AI Studio iframe-compatible CSP, camera allowed for operator QR scan)
@@ -261,7 +286,7 @@ const rateBuckets = new Map<string, RateBucket>();
 const WINDOW_MS = 60_000;
 const READ_LIMIT = 200;
 const WRITE_LIMIT = 45;
-const AUTH_LIMIT = 12;
+const AUTH_LIMIT = 25;
 
 export function createRateLimiter(kind: 'read' | 'write' | 'auth') {
   const limit = kind === 'auth' ? AUTH_LIMIT : kind === 'write' ? WRITE_LIMIT : READ_LIMIT;
@@ -288,7 +313,7 @@ export function createRateLimiter(kind: 'read' | 'write' | 'auth') {
       );
 
       res.status(429).json({
-        error: 'Rate limit exceeded. Please wait before retrying.',
+        error: `Too many attempts. Please wait ${retryAfterSec}s before retrying.`,
         retryAfterSeconds: retryAfterSec
       });
       return;
@@ -320,14 +345,218 @@ function timingSafeEqualStr(a: string, b: string): boolean {
 }
 
 export function getAuthMode(): SecurityPosture['authMode'] {
+  if (recoveredOperatorCredential) return 'recovered_override';
   const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
   if (envPasscode) return 'env_passcode';
   if (claimedOperatorCredential) return 'claimed_hash';
   return 'unclaimed';
 }
 
+export function isRecoveryKeyConfigured(): boolean {
+  return Boolean(process.env.OPERATOR_RECOVERY_KEY?.trim() || claimedRecoveryKeyCredential);
+}
+
+export function isAdminEmailRecoveryConfigured(): boolean {
+  return Boolean(process.env.OPERATOR_ADMIN_EMAIL?.trim() && process.env.RESEND_API_KEY?.trim());
+}
+
+export function isAdminEmailSetWithoutMailer(): boolean {
+  return Boolean(process.env.OPERATOR_ADMIN_EMAIL?.trim() && !process.env.RESEND_API_KEY?.trim());
+}
+
+export async function generateAndStoreRecoveryKey(): Promise<string> {
+  const hex = crypto.randomBytes(12).toString('hex').toUpperCase();
+  const formatted = `PKP-REC-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}-${hex.slice(18, 24)}`;
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await hashPasscode(formatted, salt);
+  claimedRecoveryKeyCredential = {
+    salt,
+    hash,
+    claimedAt: new Date().toISOString()
+  };
+  return formatted;
+}
+
+export async function verifyRecoveryKey(candidateKey: string): Promise<boolean> {
+  const normalized = candidateKey.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!normalized) return false;
+
+  const envRecoveryKey = process.env.OPERATOR_RECOVERY_KEY?.trim();
+  if (envRecoveryKey && timingSafeEqualStr(normalized, envRecoveryKey)) {
+    return true;
+  }
+
+  if (claimedRecoveryKeyCredential) {
+    const candidateHash = await hashPasscode(normalized, claimedRecoveryKeyCredential.salt);
+    if (timingSafeEqualStr(candidateHash, claimedRecoveryKeyCredential.hash)) {
+      return true;
+    }
+    const upperHash = await hashPasscode(normalized.toUpperCase(), claimedRecoveryKeyCredential.salt);
+    if (timingSafeEqualStr(upperHash, claimedRecoveryKeyCredential.hash)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function verifyAdminEmailMatch(submittedEmail: string): boolean {
+  const adminEmail = process.env.OPERATOR_ADMIN_EMAIL?.trim().toLowerCase();
+  if (!adminEmail) return false;
+  return timingSafeEqualStr(submittedEmail.trim().toLowerCase(), adminEmail);
+}
+
+interface RecoveryChallengePayload {
+  typ: 'op_reset';
+  jti: string;
+  codeMac: string;
+  exp: number;
+}
+
+function cleanupExpiredChallenges(): void {
+  const now = Date.now();
+  for (const [jti, exp] of usedRecoveryChallenges.entries()) {
+    if (now > exp) {
+      usedRecoveryChallenges.delete(jti);
+      failedChallengeAttempts.delete(jti);
+    }
+  }
+}
+
+export async function issueAndSendEmailRecoveryChallenge(
+  submittedEmail: string
+): Promise<{ mailerConfigured: boolean; delivered: boolean; challengeToken: string | null }> {
+  const adminEmail = process.env.OPERATOR_ADMIN_EMAIL?.trim();
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  if (!adminEmail || !resendApiKey) {
+    return { mailerConfigured: false, delivered: false, challengeToken: null };
+  }
+
+  if (!verifyAdminEmailMatch(submittedEmail)) {
+    return { mailerConfigured: true, delivered: false, challengeToken: null };
+  }
+
+  cleanupExpiredChallenges();
+  const otp = String(crypto.randomInt(100000, 999999));
+  const jti = crypto.randomBytes(12).toString('hex');
+  const exp = Date.now() + 10 * 60 * 1000;
+  const codeMac = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${jti}|${adminEmail.toLowerCase()}|${otp}`)
+    .digest('hex');
+
+  const payloadObj: RecoveryChallengePayload = {
+    typ: 'op_reset',
+    jti,
+    codeMac,
+    exp
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+
+  const fromAddress =
+    process.env.OPERATOR_EMAIL_FROM?.trim() || 'Park Pilot Security <onboarding@resend.dev>';
+
+  const mailRes = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${resendApiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      from: fromAddress,
+      to: [adminEmail],
+      subject: 'Park Pilot Operator Passcode Recovery Code',
+      text: [
+        'A passcode reset was requested for the Park Pilot Operator Console.',
+        '',
+        `One-time recovery code: ${otp}`,
+        '',
+        'This code expires in 10 minutes and can only be used once.',
+        'If you did not request this reset, you can safely ignore this message.'
+      ].join('\n')
+    })
+  });
+
+  if (!mailRes.ok) {
+    throw new Error(`Email delivery failed (${mailRes.status}).`);
+  }
+
+  return {
+    mailerConfigured: true,
+    delivered: true,
+    challengeToken: `${payloadB64}.${sigB64}`
+  };
+}
+
+export function verifyEmailRecoveryChallenge(
+  challengeToken: string,
+  submittedEmail: string,
+  resetCode: string
+): { ok: boolean; reason: string } {
+  cleanupExpiredChallenges();
+  const parts = challengeToken.trim().split('.');
+  if (parts.length !== 2) {
+    return { ok: false, reason: 'Invalid recovery session token. Request a new code.' };
+  }
+
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  if (!timingSafeEqualStr(sigB64, expectedSig)) {
+    return { ok: false, reason: 'Invalid or expired recovery session.' };
+  }
+
+  let parsed: RecoveryChallengePayload;
+  try {
+    parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as RecoveryChallengePayload;
+  } catch {
+    return { ok: false, reason: 'Malformed recovery challenge.' };
+  }
+
+  if (parsed.typ !== 'op_reset' || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+    return { ok: false, reason: 'Recovery code has expired. Request a new code.' };
+  }
+
+  if (usedRecoveryChallenges.has(parsed.jti)) {
+    return { ok: false, reason: 'Recovery code has already been used. Request a new code.' };
+  }
+
+  const attempts = failedChallengeAttempts.get(parsed.jti) ?? 0;
+  if (attempts >= 5) {
+    return { ok: false, reason: 'Too many incorrect codes entered. Request a new recovery code.' };
+  }
+
+  if (!verifyAdminEmailMatch(submittedEmail)) {
+    failedChallengeAttempts.set(parsed.jti, attempts + 1);
+    return { ok: false, reason: 'Invalid email address or recovery code.' };
+  }
+
+  const cleanCode = resetCode.replace(/[\s-]/g, '').trim();
+  const candidateMac = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${parsed.jti}|${submittedEmail.trim().toLowerCase()}|${cleanCode}`)
+    .digest('hex');
+
+  if (!timingSafeEqualStr(candidateMac, parsed.codeMac)) {
+    failedChallengeAttempts.set(parsed.jti, attempts + 1);
+    return { ok: false, reason: 'Invalid email address or recovery code.' };
+  }
+
+  usedRecoveryChallenges.set(parsed.jti, parsed.exp);
+  failedChallengeAttempts.delete(parsed.jti);
+  return { ok: true, reason: 'Email recovery code verified.' };
+}
+
 export async function claimFirstRunOperator(passcode: string): Promise<boolean> {
-  if (process.env.OPERATOR_PASSCODE?.trim()) {
+  if (process.env.OPERATOR_PASSCODE?.trim() || recoveredOperatorCredential) {
     return false;
   }
   if (claimedOperatorCredential) {
@@ -343,12 +572,38 @@ export async function claimFirstRunOperator(passcode: string): Promise<boolean> 
   return true;
 }
 
+export async function applyRecoveredOperatorPasscode(newPasscode: string): Promise<void> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await hashPasscode(newPasscode, salt);
+  const credential: OperatorCredential = {
+    salt,
+    hash,
+    claimedAt: new Date().toISOString()
+  };
+
+  if (process.env.OPERATOR_PASSCODE?.trim()) {
+    recoveredOperatorCredential = credential;
+  } else {
+    recoveredOperatorCredential = null;
+    claimedOperatorCredential = credential;
+  }
+}
+
 export async function verifyOperatorPasscode(passcode: string): Promise<boolean> {
   const normalized = passcode.trim();
+
+  if (recoveredOperatorCredential) {
+    const candidateHash = await hashPasscode(normalized, recoveredOperatorCredential.salt);
+    if (timingSafeEqualStr(candidateHash, recoveredOperatorCredential.hash)) return true;
+    const exactHash = await hashPasscode(passcode, recoveredOperatorCredential.salt);
+    return timingSafeEqualStr(exactHash, recoveredOperatorCredential.hash);
+  }
+
   const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
   if (envPasscode) {
     return timingSafeEqualStr(normalized, envPasscode) || timingSafeEqualStr(passcode, envPasscode);
   }
+
   if (!claimedOperatorCredential) {
     return false;
   }
@@ -436,6 +691,9 @@ export function getSecurityPosture(authHeader?: string): SecurityPosture {
   return {
     authMode: getAuthMode(),
     operatorAuthenticated: Boolean(session),
+    recoveryKeyConfigured: isRecoveryKeyConfigured(),
+    adminEmailRecoveryConfigured: isAdminEmailRecoveryConfigured(),
+    adminEmailSetWithoutMailer: isAdminEmailSetWithoutMailer(),
     cspEnforced: true,
     qrSignatureAlgorithm: 'HMAC-SHA256',
     rateLimiterActive: true,

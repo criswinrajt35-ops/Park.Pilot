@@ -87,6 +87,10 @@ export interface AuditLogEntry {
     | 'auth_success'
     | 'auth_failure'
     | 'operator_claimed'
+    | 'passcode_reset'
+    | 'recovery_key_rotated'
+    | 'recovery_requested'
+    | 'recovery_failed'
     | 'booking_created'
     | 'booking_cancelled'
     | 'qr_verified'
@@ -106,8 +110,11 @@ export interface AuditLogEntry {
 }
 
 export interface SecurityPosture {
-  authMode: 'env_passcode' | 'claimed_hash' | 'unclaimed';
+  authMode: 'env_passcode' | 'claimed_hash' | 'recovered_override' | 'unclaimed';
   operatorAuthenticated: boolean;
+  recoveryKeyConfigured: boolean;
+  adminEmailRecoveryConfigured: boolean;
+  adminEmailSetWithoutMailer: boolean;
   cspEnforced: boolean;
   qrSignatureAlgorithm: 'HMAC-SHA256';
   rateLimiterActive: boolean;

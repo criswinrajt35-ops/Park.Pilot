@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Copy, Eye, EyeOff, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { AuditLogEntry, SecurityPosture } from '../shared/types';
+import { OperatorRecoveryPanel } from './OperatorRecoveryPanel';
 
 interface SecurityAuditViewProps {
   operatorToken: string | null;
@@ -16,6 +17,10 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
   const [chainVerified, setChainVerified] = useState<boolean>(true);
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [rotatingKey, setRotatingKey] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authMessage, setAuthMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -58,35 +63,118 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
     void loadPostureAndAudit();
   }, [loadPostureAndAudit]);
 
+  async function parseAuthResponse(res: Response): Promise<{
+    token?: string;
+    error?: string;
+    code?: string;
+    authMode?: SecurityPosture['authMode'];
+    recoveryKey?: string;
+  }> {
+    const raw = await res.text();
+    if (!raw) {
+      return { error: `Server returned HTTP ${res.status} (${res.statusText || 'empty response'}).` };
+    }
+    try {
+      return JSON.parse(raw) as {
+        token?: string;
+        error?: string;
+        code?: string;
+        authMode?: SecurityPosture['authMode'];
+        recoveryKey?: string;
+      };
+    } catch {
+      return { error: `Unexpected server response (HTTP ${res.status}).` };
+    }
+  }
+
+  async function handleRotateRecoveryKey(): Promise<void> {
+    if (!operatorToken) return;
+    setRotatingKey(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/recovery-key/rotate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${operatorToken}` }
+      });
+      if (res.status === 401) {
+        onTokenChange(null);
+        return;
+      }
+      const data = await parseAuthResponse(res);
+      if (!res.ok || !data.recoveryKey) {
+        setAuthError(data.error || 'Unable to generate recovery key.');
+        return;
+      }
+      setGeneratedRecoveryKey(data.recoveryKey);
+      setCopiedKey(false);
+      void loadPostureAndAudit();
+    } catch {
+      setAuthError('Network error while generating recovery key.');
+    } finally {
+      setRotatingKey(false);
+    }
+  }
+
   async function handleAuthSubmit(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
     setAuthMessage(null);
-    const trimmed = passcode.trim();
-    if (trimmed.length < 8) {
-      setAuthError('Passcode must be at least 8 characters.');
+    const cleaned = passcode.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    if (!cleaned) {
+      setAuthError('Enter your operator passcode.');
+      return;
+    }
+
+    const isUnclaimed = posture?.authMode === 'unclaimed';
+    if (isUnclaimed && cleaned.length < 8) {
+      setAuthError('New operator passcode must be at least 8 characters.');
       return;
     }
 
     setBusy(true);
     try {
-      const endpoint = posture?.authMode === 'unclaimed' ? '/api/auth/claim' : '/api/auth/login';
+      let endpoint = isUnclaimed ? '/api/auth/claim' : '/api/auth/login';
       let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: trimmed })
+        body: JSON.stringify({ passcode: cleaned })
       });
       if (endpoint === '/api/auth/claim' && res.status === 409) {
-        res = await fetch('/api/auth/login', {
+        endpoint = '/api/auth/login';
+        res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passcode: trimmed })
+          body: JSON.stringify({ passcode: cleaned })
         });
+      } else if (endpoint === '/api/auth/login' && res.status === 409) {
+        const check = await parseAuthResponse(res);
+        if (check.code === 'UNCLAIMED') {
+          void loadPostureAndAudit();
+          if (cleaned.length < 8) {
+            setAuthError('No passcode is set yet. Create a first-run passcode (at least 8 characters).');
+            return;
+          }
+          endpoint = '/api/auth/claim';
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ passcode: cleaned })
+          });
+        } else {
+          setAuthError(check.error || 'Authentication conflict.');
+          return;
+        }
       }
-      const data = (await res.json()) as { token?: string; error?: string };
+
+      const data = await parseAuthResponse(res);
       if (!res.ok || !data.token) {
-        setAuthError(data.error || 'Authentication failed.');
+        void loadPostureAndAudit();
+        setAuthError(data.error || `Authentication failed (HTTP ${res.status}).`);
         return;
+      }
+      if (data.recoveryKey) {
+        setGeneratedRecoveryKey(data.recoveryKey);
+        setCopiedKey(false);
       }
       onTokenChange(data.token);
       setPasscode('');
@@ -96,7 +184,7 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
           : 'Operator session authenticated.'
       );
     } catch {
-      setAuthError('Unable to reach authentication service.');
+      setAuthError('Network error while contacting authentication service.');
     } finally {
       setBusy(false);
     }
@@ -145,10 +233,80 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
                 Signed HMAC-SHA256 Bearer token held strictly in React memory (never persisted to
                 browser storage). QR verification, gate check-in/out, and bay overrides are unlocked.
               </div>
+
+              {authMessage && (
+                <p className="rounded-md bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                  {authMessage}
+                </p>
+              )}
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-800">Passcode Recovery Setup</span>
+                  <span
+                    className={`font-medium ${
+                      posture?.recoveryKeyConfigured || posture?.adminEmailRecoveryConfigured
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    {posture?.recoveryKeyConfigured || posture?.adminEmailRecoveryConfigured
+                      ? 'Ready'
+                      : 'Not set'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  Recovery Key:{' '}
+                  <span className="font-medium text-slate-900">
+                    {posture?.recoveryKeyConfigured ? 'Configured' : 'Not generated'}
+                  </span>{' '}
+                  · Admin Email:{' '}
+                  <span className="font-medium text-slate-900">
+                    {posture?.adminEmailRecoveryConfigured ? 'Ready' : 'Not configured'}
+                  </span>
+                </p>
+
+                {generatedRecoveryKey && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 space-y-1.5">
+                    <p className="text-[11px] font-medium text-amber-950">
+                      Save this one-time key (shown once):
+                    </p>
+                    <p className="break-all rounded border border-amber-200 bg-white px-2 py-1 font-mono text-[11px] font-bold text-slate-900">
+                      {generatedRecoveryKey}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(generatedRecoveryKey);
+                        setCopiedKey(true);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-950 hover:bg-amber-100"
+                    >
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                      {copiedKey ? 'Copied' : 'Copy Recovery Key'}
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={rotatingKey}
+                  onClick={() => void handleRotateRecoveryKey()}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {rotatingKey
+                    ? 'Generating...'
+                    : posture?.recoveryKeyConfigured
+                      ? 'Rotate One-Time Recovery Key'
+                      : 'Generate One-Time Recovery Key'}
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={() => {
                   onTokenChange(null);
+                  setGeneratedRecoveryKey(null);
                   setAuthMessage('Operator session cleared from memory.');
                 }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50"
@@ -156,27 +314,58 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
                 End Operator Session
               </button>
             </div>
+          ) : showRecovery ? (
+            <OperatorRecoveryPanel
+              posture={posture}
+              onRecovered={(token, notice) => {
+                setShowRecovery(false);
+                setAuthError(null);
+                setAuthMessage(notice);
+                onTokenChange(token);
+                void loadPostureAndAudit();
+              }}
+              onCancel={() => {
+                setShowRecovery(false);
+                setAuthError(null);
+              }}
+            />
           ) : (
-            <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
+            <form noValidate onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
               <p className="text-xs text-slate-600">
                 {posture?.authMode === 'unclaimed'
                   ? 'No operator passcode is set yet. Claim first-run operator access below (hashed with scrypt on the server).'
-                  : 'Enter the operator passcode to unlock QR gate verification and audit logs.'}
+                  : posture?.authMode === 'env_passcode'
+                    ? 'Server OPERATOR_PASSCODE secret is active. Enter your configured passcode or use Forgot passcode? below.'
+                    : 'Enter the operator passcode to unlock QR gate verification and audit logs.'}
               </p>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700">
-                  {posture?.authMode === 'unclaimed'
-                    ? 'Set Operator Passcode (min 8 chars)'
-                    : 'Operator Passcode'}
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-slate-700">
+                    {posture?.authMode === 'unclaimed'
+                      ? 'Set Operator Passcode (min 8 chars)'
+                      : 'Operator Passcode'}
+                  </label>
+                  {posture?.authMode !== 'unclaimed' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthError(null);
+                        setShowRecovery(true);
+                      }}
+                      className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
+                    >
+                      Forgot passcode?
+                    </button>
+                  )}
+                </div>
                 <div className="relative mt-1">
                   <input
                     type={showPasscode ? 'text' : 'password'}
                     required
-                    minLength={8}
+                    minLength={posture?.authMode === 'unclaimed' ? 8 : 1}
                     maxLength={128}
-                    autoComplete="current-password"
+                    autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'off'}
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}

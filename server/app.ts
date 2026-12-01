@@ -6,16 +6,23 @@ import {
   BookingCancelSchema,
   BookingCreateSchema,
   FacilityStatusUpdateSchema,
-  OperatorAuthSchema,
+  OperatorClaimSchema,
   OperatorGateActionSchema,
+  OperatorLoginSchema,
   QrVerifySchema,
+  RecoveryEmailRequestSchema,
+  RecoveryResetSchema,
   SlotStatusUpdateSchema,
   appendAuditLog,
+  applyRecoveredOperatorPasscode,
   claimFirstRunOperator,
   createRateLimiter,
+  generateAndStoreRecoveryKey,
   getAuditLogEntries,
   getAuthMode,
   getSecurityPosture,
+  isRecoveryKeyConfigured,
+  issueAndSendEmailRecoveryChallenge,
   issueBearerToken,
   requireOperatorAuth,
   sanitizePlate,
@@ -24,8 +31,10 @@ import {
   signQrPayload,
   verifyAuditChain,
   verifyBearerToken,
+  verifyEmailRecoveryChallenge,
   verifyOperatorPasscode,
-  verifyQrPayload
+  verifyQrPayload,
+  verifyRecoveryKey
 } from './security';
 import { ParkingBooking, ParkingFacility } from '../src/shared/types';
 
@@ -656,38 +665,49 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/auth/claim', authLimiter, async (req, res) => {
-    const parsed = OperatorAuthSchema.safeParse(req.body);
+    const parsed = OperatorClaimSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Passcode must be at least 8 characters.' });
+      res.status(400).json({ error: 'New operator passcode must be at least 8 characters.' });
       return;
     }
 
     const mode = getAuthMode();
     if (mode !== 'unclaimed') {
-      res.status(409).json({ error: 'Operator access is already configured.' });
+      res.status(409).json({ error: 'Operator access is already configured.', authMode: mode });
       return;
     }
 
     const claimed = await claimFirstRunOperator(parsed.data.passcode);
     if (!claimed) {
-      res.status(409).json({ error: 'Unable to claim operator access.' });
+      res.status(409).json({ error: 'Unable to claim operator access.', authMode: getAuthMode() });
       return;
     }
 
+    const recoveryKey = await generateAndStoreRecoveryKey();
     const { token, expiresAt } = issueBearerToken('operator:primary');
     appendAuditLog(
       'operator_claimed',
       'operator:primary',
       'allowed',
-      'First-run operator passcode claimed and hashed with scrypt.'
+      'First-run operator passcode claimed and one-time recovery key generated.'
     );
-    res.status(201).json({ token, expiresAt, authMode: getAuthMode() });
+    res.status(201).json({ token, expiresAt, authMode: getAuthMode(), recoveryKey });
   });
 
   app.post('/api/auth/login', authLimiter, async (req, res) => {
-    const parsed = OperatorAuthSchema.safeParse(req.body);
+    const mode = getAuthMode();
+    if (mode === 'unclaimed') {
+      res.status(409).json({
+        error: 'No operator passcode is set yet. Create a first-run passcode to unlock.',
+        code: 'UNCLAIMED',
+        authMode: mode
+      });
+      return;
+    }
+
+    const parsed = OperatorLoginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Passcode must be at least 8 characters.' });
+      res.status(400).json({ error: 'Enter your operator passcode to sign in.' });
       return;
     }
 
@@ -699,7 +719,13 @@ export function createApiApp(): Express {
         'blocked',
         'Invalid operator passcode attempt rejected.'
       );
-      res.status(401).json({ error: 'Invalid operator passcode.' });
+      res.status(401).json({
+        error:
+          mode === 'env_passcode'
+            ? 'Incorrect passcode. Check the OPERATOR_PASSCODE configured in Secrets / Environment Variables.'
+            : 'Incorrect operator passcode.',
+        authMode: mode
+      });
       return;
     }
 
@@ -710,7 +736,129 @@ export function createApiApp(): Express {
       'allowed',
       'Operator session established via HMAC-SHA256 Bearer token.'
     );
-    res.json({ token, expiresAt, authMode: getAuthMode() });
+    res.json({ token, expiresAt, authMode: mode });
+  });
+
+  app.post('/api/auth/recovery-key/rotate', authLimiter, requireOperatorAuth, async (_req, res) => {
+    const recoveryKey = await generateAndStoreRecoveryKey();
+    appendAuditLog(
+      'recovery_key_rotated',
+      'operator:primary',
+      'allowed',
+      'Operator generated a new scrypt-hashed one-time recovery key.'
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ recoveryKey });
+  });
+
+  app.post('/api/auth/recover/request', authLimiter, async (req, res) => {
+    const parsed = RecoveryEmailRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid administrative email address.' });
+      return;
+    }
+
+    try {
+      const result = await issueAndSendEmailRecoveryChallenge(parsed.data.email);
+      if (!result.mailerConfigured) {
+        res.status(503).json({
+          error:
+            'Administrative email recovery is not configured on this server (requires OPERATOR_ADMIN_EMAIL and RESEND_API_KEY). Use a Recovery Key instead.'
+        });
+        return;
+      }
+
+      appendAuditLog(
+        'recovery_requested',
+        `client:${req.ip || 'unknown'}`,
+        result.delivered ? 'allowed' : 'flagged',
+        result.delivered
+          ? 'Dispatched single-use passcode recovery code to configured administrative email.'
+          : 'Recovery email request did not match configured administrative address.'
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        message:
+          'If that address matches the configured administrative email, a 6-digit recovery code has been sent.',
+        challengeToken: result.challengeToken ?? `noop.${crypto.randomBytes(16).toString('hex')}`
+      });
+    } catch {
+      res.status(502).json({
+        error: 'Unable to send recovery email right now. Try again or use a Recovery Key.'
+      });
+    }
+  });
+
+  app.post('/api/auth/recover/reset', authLimiter, async (req, res) => {
+    const parsed = RecoveryResetSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Check your recovery credentials and new passcode (min 8 characters).'
+      });
+      return;
+    }
+
+    const input = parsed.data;
+    if (input.method === 'recovery_key') {
+      if (!isRecoveryKeyConfigured()) {
+        res.status(503).json({
+          error:
+            'No recovery key is configured on this server yet. Set OPERATOR_RECOVERY_KEY in Secrets / Environment Variables or generate a recovery key while signed in.'
+        });
+        return;
+      }
+      if (!input.recoveryKey) {
+        res.status(400).json({ error: 'Enter your operator recovery key.' });
+        return;
+      }
+
+      const keyValid = await verifyRecoveryKey(input.recoveryKey);
+      if (!keyValid) {
+        appendAuditLog(
+          'recovery_failed',
+          `client:${req.ip || 'unknown'}`,
+          'blocked',
+          'Rejected operator passcode reset attempt with invalid recovery key.'
+        );
+        res.status(401).json({ error: 'Invalid recovery key.' });
+        return;
+      }
+    } else {
+      if (!input.email || !input.resetCode || !input.challengeToken) {
+        res.status(400).json({ error: 'Enter your administrative email and 6-digit recovery code.' });
+        return;
+      }
+      const check = verifyEmailRecoveryChallenge(input.challengeToken, input.email, input.resetCode);
+      if (!check.ok) {
+        appendAuditLog(
+          'recovery_failed',
+          `client:${req.ip || 'unknown'}`,
+          'blocked',
+          `Rejected email passcode reset: ${check.reason}`
+        );
+        res.status(401).json({ error: check.reason });
+        return;
+      }
+    }
+
+    await applyRecoveredOperatorPasscode(input.newPasscode);
+    const { token, expiresAt } = issueBearerToken('operator:primary');
+    const authMode = getAuthMode();
+    appendAuditLog(
+      'passcode_reset',
+      'operator:primary',
+      'allowed',
+      `Operator passcode reset via ${input.method === 'recovery_key' ? 'recovery key' : 'administrative email code'}.`
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      token,
+      expiresAt,
+      authMode,
+      envOverrideActive: Boolean(process.env.OPERATOR_PASSCODE?.trim())
+    });
   });
 
   app.get('/api/security/audit', readLimiter, requireOperatorAuth, (_req, res) => {

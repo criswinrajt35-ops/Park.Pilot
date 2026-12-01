@@ -3,6 +3,7 @@ import jsQR from 'jsqr';
 import {
   Camera,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   KeyRound,
@@ -25,6 +26,7 @@ import {
   QrVerificationResult,
   SecurityPosture
 } from '../shared/types';
+import { OperatorRecoveryPanel } from './OperatorRecoveryPanel';
 import { SecurityAuditView } from './SecurityAuditView';
 
 export type OperatorTab = 'gate' | 'bays' | 'ledger' | 'security';
@@ -52,6 +54,10 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
   const [posture, setPosture] = useState<SecurityPosture | null>(null);
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
+  const [showRecovery, setShowRecovery] = useState(false);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const [oneTimeRecoveryKey, setOneTimeRecoveryKey] = useState<string | null>(null);
+  const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
@@ -109,6 +115,7 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
       if (res.status === 401) {
         setAuthError('Operator session expired or could not be verified. Please sign in again.');
         onTokenChange(null);
+        void loadPosture();
         return;
       }
       if (res.ok) {
@@ -383,42 +390,98 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
     }
   }
 
+  async function parseAuthResponse(res: Response): Promise<{
+    token?: string;
+    error?: string;
+    code?: string;
+    authMode?: SecurityPosture['authMode'];
+    recoveryKey?: string;
+  }> {
+    const raw = await res.text();
+    if (!raw) {
+      return { error: `Server returned HTTP ${res.status} (${res.statusText || 'empty response'}).` };
+    }
+    try {
+      return JSON.parse(raw) as {
+        token?: string;
+        error?: string;
+        code?: string;
+        authMode?: SecurityPosture['authMode'];
+        recoveryKey?: string;
+      };
+    } catch {
+      return { error: `Unexpected server response (HTTP ${res.status}).` };
+    }
+  }
+
   async function handleOperatorLogin(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     setAuthError(null);
-    const trimmedPasscode = passcode.trim();
-    if (trimmedPasscode.length < 8) {
-      setAuthError('Passcode must be at least 8 characters.');
+    const cleanedPasscode = passcode.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    if (!cleanedPasscode) {
+      setAuthError('Enter your operator passcode.');
       return;
     }
+
+    const isUnclaimed = posture?.authMode === 'unclaimed';
+    if (isUnclaimed && cleanedPasscode.length < 8) {
+      setAuthError('New operator passcode must be at least 8 characters.');
+      return;
+    }
+
     setAuthBusy(true);
     try {
-      const endpoint = posture?.authMode === 'unclaimed' ? '/api/auth/claim' : '/api/auth/login';
+      let endpoint = isUnclaimed ? '/api/auth/claim' : '/api/auth/login';
       let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: trimmedPasscode })
+        body: JSON.stringify({ passcode: cleanedPasscode })
       });
 
-      // If claim raced or env passcode is already active, fall back cleanly to login
+      // Handle claim/login mode mismatches cleanly if posture changed or had not loaded yet
       if (endpoint === '/api/auth/claim' && res.status === 409) {
-        res = await fetch('/api/auth/login', {
+        endpoint = '/api/auth/login';
+        res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passcode: trimmedPasscode })
+          body: JSON.stringify({ passcode: cleanedPasscode })
         });
+      } else if (endpoint === '/api/auth/login' && res.status === 409) {
+        const check = await parseAuthResponse(res);
+        if (check.code === 'UNCLAIMED') {
+          await loadPosture();
+          if (cleanedPasscode.length < 8) {
+            setAuthError('No passcode is set yet. Create a first-run passcode (at least 8 characters).');
+            return;
+          }
+          endpoint = '/api/auth/claim';
+          res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ passcode: cleanedPasscode })
+          });
+        } else {
+          setAuthError(check.error || 'Authentication conflict.');
+          return;
+        }
       }
 
-      const data = (await res.json()) as { token?: string; error?: string };
+      const data = await parseAuthResponse(res);
       if (!res.ok || !data.token) {
-        setAuthError(data.error || 'Authentication failed.');
+        void loadPosture();
+        setAuthError(data.error || `Authentication failed (HTTP ${res.status}).`);
         return;
       }
       setAuthError(null);
+      if (data.recoveryKey) {
+        setOneTimeRecoveryKey(data.recoveryKey);
+        setCopiedRecoveryKey(false);
+      }
       onTokenChange(data.token);
       setPasscode('');
+      void loadPosture();
     } catch {
-      setAuthError('Unable to reach authentication service.');
+      setAuthError('Network error while contacting authentication service.');
     } finally {
       setAuthBusy(false);
     }
@@ -474,75 +537,124 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
     return (
       <div className="mx-auto flex w-full max-w-lg flex-1 items-center px-4 py-12">
         <div className="w-full rounded-lg border border-slate-200 bg-white p-6 space-y-4">
-          <div className="flex items-center gap-2.5">
-            <KeyRound className="h-5 w-5 text-blue-700" aria-hidden="true" />
-            <div>
-              <h1 className="text-lg font-bold text-slate-900">
-                Parking Operator Console Sign-In
-              </h1>
-              <p className="text-xs text-slate-500">
-                {posture?.authMode === 'unclaimed'
-                  ? 'First-run setup: claim an operator passcode (min 8 chars) to unlock the QR gate scanner and bay controls.'
-                  : 'Enter your operator passcode to verify driver QR passes and manage facility bays.'}
-              </p>
-            </div>
-          </div>
-
-          <form onSubmit={(e) => void handleOperatorLogin(e)} className="space-y-3">
-            <div>
-              <label htmlFor="op-passcode" className="block text-xs font-medium text-slate-700">
-                {posture?.authMode === 'unclaimed' ? 'Create Operator Passcode' : 'Operator Passcode'}
-              </label>
-              <div className="relative mt-1">
-                <input
-                  id="op-passcode"
-                  type={showPasscode ? 'text' : 'password'}
-                  required
-                  minLength={8}
-                  maxLength={128}
-                  autoComplete="current-password"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  enterKeyHint="go"
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
-                  placeholder="Minimum 8 characters..."
-                  className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPasscode((prev) => !prev)}
-                  aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-                >
-                  {showPasscode ? (
-                    <EyeOff className="h-4 w-4" aria-hidden="true" />
-                  ) : (
-                    <Eye className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
+          {showRecovery ? (
+            <OperatorRecoveryPanel
+              posture={posture}
+              onRecovered={(token, notice) => {
+                setShowRecovery(false);
+                setAuthError(null);
+                setRecoveryNotice(notice);
+                onTokenChange(token);
+                void loadPosture();
+              }}
+              onCancel={() => {
+                setShowRecovery(false);
+                setAuthError(null);
+              }}
+            />
+          ) : (
+            <>
+              <div className="flex items-center gap-2.5">
+                <KeyRound className="h-5 w-5 text-blue-700" aria-hidden="true" />
+                <div>
+                  <h1 className="text-lg font-bold text-slate-900">
+                    Parking Operator Console Sign-In
+                  </h1>
+                  <p className="text-xs text-slate-500">
+                    {posture?.authMode === 'unclaimed'
+                      ? 'First-run setup: claim an operator passcode (min 8 chars) to unlock the QR gate scanner and bay controls.'
+                      : 'Enter your operator passcode to verify driver QR passes and manage facility bays.'}
+                  </p>
+                </div>
               </div>
-            </div>
 
-            {authError && (
-              <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                {authError}
-              </p>
-            )}
+              <form noValidate onSubmit={(e) => void handleOperatorLogin(e)} className="space-y-3">
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="op-passcode" className="block text-xs font-medium text-slate-700">
+                      {posture?.authMode === 'unclaimed' ? 'Create Operator Passcode' : 'Operator Passcode'}
+                    </label>
+                    {posture?.authMode !== 'unclaimed' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthError(null);
+                          setShowRecovery(true);
+                        }}
+                        className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
+                      >
+                        Forgot passcode?
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative mt-1">
+                    <input
+                      id="op-passcode"
+                      type={showPasscode ? 'text' : 'password'}
+                      required
+                      minLength={posture?.authMode === 'unclaimed' ? 8 : 1}
+                      maxLength={128}
+                      autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'off'}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      enterKeyHint="go"
+                      value={passcode}
+                      onChange={(e) => setPasscode(e.target.value)}
+                      placeholder={
+                        posture?.authMode === 'unclaimed'
+                          ? 'Minimum 8 characters...'
+                          : 'Enter operator passcode...'
+                      }
+                      className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasscode((prev) => !prev)}
+                      aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                    >
+                      {showPasscode ? (
+                        <EyeOff className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
 
-            <button
-              type="submit"
-              disabled={authBusy}
-              className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              {authBusy
-                ? 'Authenticating...'
-                : posture?.authMode === 'unclaimed'
-                  ? 'Claim Operator Console'
-                  : 'Unlock Operator Console'}
-            </button>
-          </form>
+                {authError && (
+                  <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    {authError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {authBusy
+                    ? 'Authenticating...'
+                    : posture?.authMode === 'unclaimed'
+                      ? 'Claim Operator Console'
+                      : 'Unlock Operator Console'}
+                </button>
+
+                <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                  {posture?.authMode === 'recovered_override'
+                    ? 'Active mode: Passcode was reset via recovery in this session. Update OPERATOR_PASSCODE in Secrets / Environment Variables if you want it persisted across restarts.'
+                    : posture?.authMode === 'env_passcode'
+                      ? 'Active mode: Server OPERATOR_PASSCODE secret is set. Sign in, or use Forgot passcode? with your recovery key or admin email.'
+                      : posture?.authMode === 'claimed_hash'
+                        ? 'Active mode: First-run passcode is claimed for this running server.'
+                        : posture?.authMode === 'unclaimed'
+                          ? 'Active mode: First-run setup. Choose an 8+ character passcode (a backup recovery key will be generated automatically).'
+                          : 'Checking server authentication mode...'}
+                </div>
+              </form>
+            </>
+          )}
         </div>
       </div>
     );
@@ -550,6 +662,53 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
 
   return (
     <div className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6 space-y-6">
+      {oneTimeRecoveryKey && (
+        <div className="flex flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="space-y-1 text-xs text-amber-950">
+            <p className="font-semibold">Save your one-time Operator Recovery Key</p>
+            <p className="text-amber-900">
+              Keep this key somewhere safe in case you forget your passcode (shown only once):
+            </p>
+            <p className="inline-block rounded border border-amber-200 bg-white px-2.5 py-1 font-mono text-xs font-bold text-slate-900">
+              {oneTimeRecoveryKey}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(oneTimeRecoveryKey);
+                setCopiedRecoveryKey(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-950 hover:bg-amber-100"
+            >
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              {copiedRecoveryKey ? 'Copied' : 'Copy Key'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setOneTimeRecoveryKey(null)}
+              className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            >
+              I Saved It
+            </button>
+          </div>
+        </div>
+      )}
+
+      {recoveryNotice && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+          <span>{recoveryNotice}</span>
+          <button
+            type="button"
+            onClick={() => setRecoveryNotice(null)}
+            className="shrink-0 font-medium text-emerald-800 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Operator KPI Strip */}
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-4 font-mono tabular-nums">
         <div className="rounded-lg border border-slate-200 bg-white p-4">
