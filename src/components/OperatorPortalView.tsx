@@ -3,6 +3,8 @@ import jsQR from 'jsqr';
 import {
   Camera,
   CheckCircle2,
+  Eye,
+  EyeOff,
   KeyRound,
   LogIn,
   LogOut,
@@ -49,6 +51,7 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
 }) => {
   const [posture, setPosture] = useState<SecurityPosture | null>(null);
   const [passcode, setPasscode] = useState('');
+  const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
 
@@ -104,6 +107,7 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
         headers: { Authorization: `Bearer ${operatorToken}` }
       });
       if (res.status === 401) {
+        setAuthError('Operator session expired or could not be verified. Please sign in again.');
         onTokenChange(null);
         return;
       }
@@ -382,23 +386,35 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
   async function handleOperatorLogin(e: React.FormEvent): Promise<void> {
     e.preventDefault();
     setAuthError(null);
-    if (passcode.length < 8) {
+    const trimmedPasscode = passcode.trim();
+    if (trimmedPasscode.length < 8) {
       setAuthError('Passcode must be at least 8 characters.');
       return;
     }
     setAuthBusy(true);
     try {
       const endpoint = posture?.authMode === 'unclaimed' ? '/api/auth/claim' : '/api/auth/login';
-      const res = await fetch(endpoint, {
+      let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode })
+        body: JSON.stringify({ passcode: trimmedPasscode })
       });
+
+      // If claim raced or env passcode is already active, fall back cleanly to login
+      if (endpoint === '/api/auth/claim' && res.status === 409) {
+        res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode: trimmedPasscode })
+        });
+      }
+
       const data = (await res.json()) as { token?: string; error?: string };
       if (!res.ok || !data.token) {
         setAuthError(data.error || 'Authentication failed.');
         return;
       }
+      setAuthError(null);
       onTokenChange(data.token);
       setPasscode('');
     } catch {
@@ -477,17 +493,36 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
               <label htmlFor="op-passcode" className="block text-xs font-medium text-slate-700">
                 {posture?.authMode === 'unclaimed' ? 'Create Operator Passcode' : 'Operator Passcode'}
               </label>
-              <input
-                id="op-passcode"
-                type="password"
-                required
-                minLength={8}
-                maxLength={128}
-                value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
-                placeholder="Minimum 8 characters..."
-                className="mt-1 h-10 w-full rounded-md border border-slate-300 px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-              />
+              <div className="relative mt-1">
+                <input
+                  id="op-passcode"
+                  type={showPasscode ? 'text' : 'password'}
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="current-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  enterKeyHint="go"
+                  value={passcode}
+                  onChange={(e) => setPasscode(e.target.value)}
+                  placeholder="Minimum 8 characters..."
+                  className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPasscode((prev) => !prev)}
+                  aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                >
+                  {showPasscode ? (
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             </div>
 
             {authError && (

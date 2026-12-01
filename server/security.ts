@@ -1,11 +1,22 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
-import { AuditLogEntry, SecurityPosture } from '../src/shared/types.ts';
+import { AuditLogEntry, SecurityPosture } from '../src/shared/types';
 
-// Strictly in-memory ephemeral secrets unless configured via server env vars
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const QR_SIGNING_SECRET = process.env.QR_SIGNING_SECRET || SESSION_SECRET;
+// Derive consistent signing keys from configured secrets so serverless instances verify tokens reliably;
+// falls back to ephemeral in-memory random bytes when no env secret is set yet.
+function resolveSigningKey(explicitEnv: string | undefined, purpose: string): string {
+  const trimmedExplicit = explicitEnv?.trim();
+  if (trimmedExplicit) return trimmedExplicit;
+  const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
+  if (envPasscode) {
+    return crypto.createHmac('sha256', envPasscode).update(purpose).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = resolveSigningKey(process.env.SESSION_SECRET, 'park-pilot-session-v1');
+const QR_SIGNING_SECRET = process.env.QR_SIGNING_SECRET?.trim() || resolveSigningKey(process.env.SESSION_SECRET, 'park-pilot-qr-v1');
 
 interface OperatorCredential {
   salt: string;
@@ -224,11 +235,11 @@ export function securityHeadersMiddleware(_req: Request, res: Response, next: Ne
     'Content-Security-Policy',
     [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' https://maps.googleapis.com https://maps.gstatic.com",
+      "script-src 'self' 'unsafe-inline' https://maps.googleapis.com https://maps.gstatic.com https://vercel.live",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob: https://*.googleapis.com https://*.gstatic.com",
-      "connect-src 'self' https://*.googleapis.com https://*.gstatic.com",
+      "connect-src 'self' https://*.googleapis.com https://*.gstatic.com https://vercel.live wss://*.vercel.live",
       "media-src 'self' blob:",
       "worker-src 'self' blob:",
       "object-src 'none'",
@@ -333,15 +344,20 @@ export async function claimFirstRunOperator(passcode: string): Promise<boolean> 
 }
 
 export async function verifyOperatorPasscode(passcode: string): Promise<boolean> {
+  const normalized = passcode.trim();
   const envPasscode = process.env.OPERATOR_PASSCODE?.trim();
   if (envPasscode) {
-    return timingSafeEqualStr(passcode, envPasscode);
+    return timingSafeEqualStr(normalized, envPasscode) || timingSafeEqualStr(passcode, envPasscode);
   }
   if (!claimedOperatorCredential) {
     return false;
   }
-  const candidateHash = await hashPasscode(passcode, claimedOperatorCredential.salt);
-  return timingSafeEqualStr(candidateHash, claimedOperatorCredential.hash);
+  const candidateHash = await hashPasscode(normalized, claimedOperatorCredential.salt);
+  if (timingSafeEqualStr(candidateHash, claimedOperatorCredential.hash)) {
+    return true;
+  }
+  const exactHash = await hashPasscode(passcode, claimedOperatorCredential.salt);
+  return timingSafeEqualStr(exactHash, claimedOperatorCredential.hash);
 }
 
 // Signed HMAC-SHA256 Bearer token issuance & verification

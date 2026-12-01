@@ -1,4 +1,4 @@
-import { ParkingFacility, ParkingSlot, VehicleType } from '../src/shared/types.ts';
+import { ParkingFacility, ParkingSlot, VehicleType } from '../src/shared/types';
 
 function buildSlotsForFacility(
   facilityCode: string,

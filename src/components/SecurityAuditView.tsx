@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Eye, EyeOff, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { AuditLogEntry, SecurityPosture } from '../shared/types';
 
 interface SecurityAuditViewProps {
@@ -15,6 +15,7 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [chainVerified, setChainVerified] = useState<boolean>(true);
   const [passcode, setPasscode] = useState('');
+  const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authMessage, setAuthMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -61,7 +62,8 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
     e.preventDefault();
     setAuthError(null);
     setAuthMessage(null);
-    if (passcode.length < 8) {
+    const trimmed = passcode.trim();
+    if (trimmed.length < 8) {
       setAuthError('Passcode must be at least 8 characters.');
       return;
     }
@@ -69,11 +71,18 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
     setBusy(true);
     try {
       const endpoint = posture?.authMode === 'unclaimed' ? '/api/auth/claim' : '/api/auth/login';
-      const res = await fetch(endpoint, {
+      let res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode })
+        body: JSON.stringify({ passcode: trimmed })
       });
+      if (endpoint === '/api/auth/claim' && res.status === 409) {
+        res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode: trimmed })
+        });
+      }
       const data = (await res.json()) as { token?: string; error?: string };
       if (!res.ok || !data.token) {
         setAuthError(data.error || 'Authentication failed.');
@@ -161,16 +170,35 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
                     ? 'Set Operator Passcode (min 8 chars)'
                     : 'Operator Passcode'}
                 </label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  maxLength={128}
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
-                  placeholder="Enter passcode..."
-                  className="mt-1 h-9 w-full rounded-md border border-slate-300 px-3 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
+                <div className="relative mt-1">
+                  <input
+                    type={showPasscode ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete="current-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    enterKeyHint="go"
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                    placeholder="Enter passcode..."
+                    className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPasscode((prev) => !prev)}
+                    aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                  >
+                    {showPasscode ? (
+                      <EyeOff className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
 
               {authError && (

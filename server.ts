@@ -3,16 +3,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { createApiApp } from './server/app.ts';
+import { createApiApp } from './server/app';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
+const IS_PROD =
+  process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
 async function startServer(): Promise<void> {
   const app = createApiApp();
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PROD) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa'

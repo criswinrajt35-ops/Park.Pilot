@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import compression from 'compression';
 import express, { Express } from 'express';
-import { INITIAL_FACILITIES } from './data.ts';
+import { INITIAL_FACILITIES } from './data';
 import {
   BookingCancelSchema,
   BookingCreateSchema,
@@ -26,8 +26,8 @@ import {
   verifyBearerToken,
   verifyOperatorPasscode,
   verifyQrPayload
-} from './security.ts';
-import { ParkingBooking, ParkingFacility } from '../src/shared/types.ts';
+} from './security';
+import { ParkingBooking, ParkingFacility } from '../src/shared/types';
 
 const facilities: ParkingFacility[] = structuredClone(INITIAL_FACILITIES);
 const bookings: ParkingBooking[] = [];
