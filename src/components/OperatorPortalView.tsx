@@ -410,7 +410,14 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
         recoveryKey?: string;
       };
     } catch {
-      return { error: `Unexpected server response (HTTP ${res.status}).` };
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('<')) {
+        return {
+          error: `Received an HTML page instead of API JSON (HTTP ${res.status}). Reload the page to refresh your session, or verify /api routes are deployed.`
+        };
+      }
+      const preview = trimmed.replace(/\s+/g, ' ').slice(0, 90);
+      return { error: `Unexpected server response (HTTP ${res.status}): ${preview}` };
     }
   }
 

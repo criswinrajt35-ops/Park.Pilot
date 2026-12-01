@@ -49,7 +49,16 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
     try {
       return JSON.parse(raw) as T & { error?: string };
     } catch {
-      return { error: `Unexpected server response (HTTP ${res.status}).` } as T & { error?: string };
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('<')) {
+        return {
+          error: `Received an HTML page instead of API JSON (HTTP ${res.status}). Reload the page to refresh your session, or verify /api routes are deployed.`
+        } as T & { error?: string };
+      }
+      const preview = trimmed.replace(/\s+/g, ' ').slice(0, 90);
+      return { error: `Unexpected server response (HTTP ${res.status}): ${preview}` } as T & {
+        error?: string;
+      };
     }
   }
 

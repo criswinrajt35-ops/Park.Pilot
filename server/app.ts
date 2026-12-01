@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import compression from 'compression';
-import express, { Express } from 'express';
+import express, { Express, NextFunction, Request, Response } from 'express';
 import { INITIAL_FACILITIES } from './data';
 import {
   BookingCancelSchema,
@@ -172,6 +172,12 @@ export function createApiApp(): Express {
 
   app.use(securityHeadersMiddleware);
   app.use(compression());
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    if (req.body !== undefined && typeof req.body === 'object' && req.body !== null) {
+      (req as Request & { _body?: boolean })._body = true;
+    }
+    next();
+  });
   app.use(express.json({ limit: '32kb' }));
 
   const readLimiter = createRateLimiter('read');
@@ -872,6 +878,24 @@ export function createApiApp(): Express {
       entries: getAuditLogEntries(),
       chainVerified: verifyAuditChain()
     });
+  });
+
+  app.all('/api/{*splat}', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status =
+      typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: number }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message =
+      status === 400
+        ? 'Invalid JSON request payload.'
+        : 'Internal server error while processing request.';
+    if (!res.headersSent) {
+      res.status(status).json({ error: message });
+    }
   });
 
   return app;
