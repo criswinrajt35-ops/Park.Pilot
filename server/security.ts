@@ -28,9 +28,20 @@ interface OperatorCredential {
   claimedAt: string;
 }
 
+interface OperatorAccount {
+  email: string;
+  fullName: string;
+  salt: string;
+  hash: string;
+  recoveryKeySalt: string;
+  recoveryKeyHash: string;
+  createdAt: string;
+}
+
 let claimedOperatorCredential: OperatorCredential | null = null;
 let recoveredOperatorCredential: OperatorCredential | null = null;
 let claimedRecoveryKeyCredential: OperatorCredential | null = null;
+const operatorAccounts = new Map<string, OperatorAccount>();
 const usedRecoveryChallenges = new Map<string, number>();
 const failedChallengeAttempts = new Map<string, number>();
 let blockedRequestsCount = 0;
@@ -247,6 +258,20 @@ export const OperatorClaimSchema = z
     { message: 'Portal password must be at least 8 characters.' }
   );
 
+export const OperatorSignUpSchema = z
+  .object({
+    fullName: z.string().trim().min(2, 'Enter your full name (at least 2 characters).').max(80),
+    email: z.string().trim().email('Enter a valid Gmail ID (e.g. name@gmail.com).').max(160),
+    password: z.string().max(128)
+  })
+  .refine(
+    (data) => {
+      const secret = data.password.trim();
+      return secret.length >= 8 && secret.length <= 128;
+    },
+    { message: 'Password must be at least 8 characters.' }
+  );
+
 export const OperatorLoginSchema = z
   .object({
     email: z.string().trim().email().max(160),
@@ -380,12 +405,16 @@ export function getConfiguredEnvPassword(): string {
 export function getAuthMode(): SecurityPosture['authMode'] {
   if (recoveredOperatorCredential) return 'recovered_override';
   if (getConfiguredEnvPassword()) return 'env_passcode';
-  if (claimedOperatorCredential) return 'claimed_hash';
+  if (claimedOperatorCredential || operatorAccounts.size > 0) return 'claimed_hash';
   return 'unclaimed';
 }
 
 export function isRecoveryKeyConfigured(): boolean {
-  return Boolean(process.env.OPERATOR_RECOVERY_KEY?.trim() || claimedRecoveryKeyCredential);
+  return Boolean(
+    process.env.OPERATOR_RECOVERY_KEY?.trim() ||
+      claimedRecoveryKeyCredential ||
+      operatorAccounts.size > 0
+  );
 }
 
 export const EXCLUSIVE_ADMIN_RECOVERY_EMAIL = 'criswinrajt35@gmail.com';
@@ -398,11 +427,24 @@ export function isAdminEmailSetWithoutMailer(): boolean {
   return !process.env.RESEND_API_KEY?.trim();
 }
 
-export async function generateAndStoreRecoveryKey(): Promise<string> {
+function formatNewRecoveryKey(): string {
   const hex = crypto.randomBytes(12).toString('hex').toUpperCase();
-  const formatted = `PKP-REC-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}-${hex.slice(18, 24)}`;
+  return `PKP-REC-${hex.slice(0, 6)}-${hex.slice(6, 12)}-${hex.slice(12, 18)}-${hex.slice(18, 24)}`;
+}
+
+export async function generateAndStoreRecoveryKey(subjectEmail?: string): Promise<string> {
+  const formatted = formatNewRecoveryKey();
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = await hashPasscode(formatted, salt);
+
+  const normalized = subjectEmail?.trim().toLowerCase();
+  if (normalized && operatorAccounts.has(normalized)) {
+    const account = operatorAccounts.get(normalized)!;
+    account.recoveryKeySalt = salt;
+    account.recoveryKeyHash = hash;
+    return formatted;
+  }
+
   claimedRecoveryKeyCredential = {
     salt,
     hash,
@@ -591,6 +633,128 @@ export function verifyEmailRecoveryChallenge(
   usedRecoveryChallenges.set(parsed.jti, parsed.exp);
   failedChallengeAttempts.delete(parsed.jti);
   return { ok: true, reason: 'Email recovery code verified.' };
+}
+
+export async function registerOperatorAccount(
+  fullName: string,
+  email: string,
+  password: string
+): Promise<
+  | { ok: true; email: string; fullName: string; recoveryKey: string }
+  | { ok: false; error: string }
+> {
+  const emailNormalized = email.trim().toLowerCase();
+  if (operatorAccounts.has(emailNormalized)) {
+    return {
+      ok: false,
+      error: 'An operator account with this Gmail ID already exists. Please Sign In instead.'
+    };
+  }
+  if (
+    verifyAdminEmailMatch(emailNormalized) &&
+    (getConfiguredEnvPassword() || recoveredOperatorCredential || claimedOperatorCredential)
+  ) {
+    return {
+      ok: false,
+      error: 'This Gmail ID is already registered as the primary operator. Sign In or use Forgot password?.'
+    };
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await hashPasscode(password.trim(), salt);
+  const recoveryKey = formatNewRecoveryKey();
+  const recoveryKeySalt = crypto.randomBytes(16).toString('hex');
+  const recoveryKeyHash = await hashPasscode(recoveryKey, recoveryKeySalt);
+
+  const safeName = sanitizeText(fullName, 80);
+  operatorAccounts.set(emailNormalized, {
+    email: emailNormalized,
+    fullName: safeName,
+    salt,
+    hash,
+    recoveryKeySalt,
+    recoveryKeyHash,
+    createdAt: new Date().toISOString()
+  });
+
+  return {
+    ok: true,
+    email: emailNormalized,
+    fullName: safeName,
+    recoveryKey
+  };
+}
+
+export function hasRegisteredOperatorAccount(email: string): boolean {
+  return operatorAccounts.has(email.trim().toLowerCase());
+}
+
+export async function verifyOperatorAccountPassword(
+  email: string,
+  password: string
+): Promise<{ valid: boolean; accountFound: boolean; fullName?: string }> {
+  const emailNormalized = email.trim().toLowerCase();
+  const account = operatorAccounts.get(emailNormalized);
+  if (!account) {
+    return { valid: false, accountFound: false };
+  }
+
+  const normalized = password.trim();
+  const candidateHash = await hashPasscode(normalized, account.salt);
+  if (timingSafeEqualStr(candidateHash, account.hash)) {
+    return { valid: true, accountFound: true, fullName: account.fullName };
+  }
+  const exactHash = await hashPasscode(password, account.salt);
+  return {
+    valid: timingSafeEqualStr(exactHash, account.hash),
+    accountFound: true,
+    fullName: account.fullName
+  };
+}
+
+export async function verifyAndResetRegisteredAccountByRecoveryKey(
+  candidateKey: string,
+  newPassword: string,
+  targetEmail?: string
+): Promise<{ matched: boolean; ok: boolean; email?: string }> {
+  const normalizedKey = candidateKey.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!normalizedKey) return { matched: false, ok: false };
+
+  const normalizedEmail = targetEmail?.trim().toLowerCase();
+  if (normalizedEmail) {
+    const account = operatorAccounts.get(normalizedEmail);
+    if (!account) return { matched: false, ok: false };
+
+    const keyHash = await hashPasscode(normalizedKey, account.recoveryKeySalt);
+    const upperKeyHash = await hashPasscode(normalizedKey.toUpperCase(), account.recoveryKeySalt);
+    if (
+      !timingSafeEqualStr(keyHash, account.recoveryKeyHash) &&
+      !timingSafeEqualStr(upperKeyHash, account.recoveryKeyHash)
+    ) {
+      return { matched: true, ok: false, email: account.email };
+    }
+
+    const newSalt = crypto.randomBytes(16).toString('hex');
+    account.salt = newSalt;
+    account.hash = await hashPasscode(newPassword.trim(), newSalt);
+    return { matched: true, ok: true, email: account.email };
+  }
+
+  for (const account of operatorAccounts.values()) {
+    const keyHash = await hashPasscode(normalizedKey, account.recoveryKeySalt);
+    const upperKeyHash = await hashPasscode(normalizedKey.toUpperCase(), account.recoveryKeySalt);
+    if (
+      timingSafeEqualStr(keyHash, account.recoveryKeyHash) ||
+      timingSafeEqualStr(upperKeyHash, account.recoveryKeyHash)
+    ) {
+      const newSalt = crypto.randomBytes(16).toString('hex');
+      account.salt = newSalt;
+      account.hash = await hashPasscode(newPassword.trim(), newSalt);
+      return { matched: true, ok: true, email: account.email };
+    }
+  }
+
+  return { matched: false, ok: false };
 }
 
 export async function claimFirstRunOperator(password: string): Promise<boolean> {

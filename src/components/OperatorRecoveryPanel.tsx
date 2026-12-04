@@ -22,6 +22,7 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
   );
 
   // Recovery key state
+  const [recoveryAccountEmail, setRecoveryAccountEmail] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
   const [showRecoveryKey, setShowRecoveryKey] = useState(false);
 
@@ -127,10 +128,12 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
 
     setBusy(true);
     try {
+      const cleanedRecoveryEmail = recoveryAccountEmail.replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toLowerCase();
       const payload =
         method === 'recovery_key'
           ? {
               method: 'recovery_key',
+              ...(cleanedRecoveryEmail ? { email: cleanedRecoveryEmail } : {}),
               recoveryKey: recoveryKey.replace(/[\u200B-\u200D\uFEFF]/g, '').trim(),
               newPassword: cleanedNew
             }
@@ -241,6 +244,25 @@ export const OperatorRecoveryPanel: React.FC<OperatorRecoveryPanelProps> = ({
               signed in.
             </div>
           )}
+
+          <div>
+            <label htmlFor="rec-email" className="block text-xs font-medium text-slate-700">
+              Operator Gmail ID <span className="font-normal text-slate-400">(optional)</span>
+            </label>
+            <input
+              id="rec-email"
+              type="email"
+              inputMode="email"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={recoveryAccountEmail}
+              onChange={(e) => setRecoveryAccountEmail(e.target.value)}
+              placeholder="operator@gmail.com"
+              className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
 
           <div>
             <label htmlFor="rec-key" className="block text-xs font-medium text-slate-700">

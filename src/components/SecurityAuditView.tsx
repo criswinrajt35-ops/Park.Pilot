@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Copy, Eye, EyeOff, KeyRound, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Copy, Eye, EyeOff, KeyRound, Lock, LogIn, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
 import { AuditLogEntry, SecurityPosture } from '../shared/types';
 import { OperatorRecoveryPanel } from './OperatorRecoveryPanel';
 
@@ -17,8 +17,11 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
   const [posture, setPosture] = useState<SecurityPosture | null>(null);
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [chainVerified, setChainVerified] = useState<boolean>(true);
+  const [authView, setAuthView] = useState<'signin' | 'signup'>('signin');
+  const [fullNameInput, setFullNameInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(null);
@@ -124,6 +127,64 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
       setAuthError('Network error while generating recovery key.');
     } finally {
       setRotatingKey(false);
+    }
+  }
+
+  async function handleSignUpSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthMessage(null);
+    const cleanedName = fullNameInput.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    const cleanedEmail = emailInput.replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toLowerCase();
+    const cleanedPassword = password.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    const cleanedConfirm = confirmPassword.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+
+    if (cleanedName.length < 2) {
+      setAuthError('Enter your full name (at least 2 characters).');
+      return;
+    }
+    if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+      setAuthError('Enter a valid Operator Gmail ID (e.g. name@gmail.com).');
+      return;
+    }
+    if (cleanedPassword.length < 8) {
+      setAuthError('Password must be at least 8 characters.');
+      return;
+    }
+    if (cleanedPassword !== cleanedConfirm) {
+      setAuthError('Password and confirmation do not match.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: cleanedName,
+          email: cleanedEmail,
+          password: cleanedPassword
+        })
+      });
+      const data = await parseAuthResponse(res);
+      if (!res.ok || !data.token) {
+        setAuthError(data.error || `Sign up failed (HTTP ${res.status}).`);
+        return;
+      }
+      if (data.recoveryKey) {
+        setGeneratedRecoveryKey(data.recoveryKey);
+        setCopiedKey(false);
+      }
+      onTokenChange(data.token, data.operatorEmail ?? cleanedEmail);
+      setFullNameInput('');
+      setPassword('');
+      setConfirmPassword('');
+      setAuthMessage('Operator account created and session token issued in memory.');
+    } catch {
+      setAuthError('Network error while contacting authentication service.');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -355,114 +416,272 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
               }}
             />
           ) : (
-            <form noValidate onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
-              <p className="text-xs text-slate-600">
-                {posture?.authMode === 'unclaimed'
-                  ? 'First-run setup: sign in with your authorized Operator Gmail ID and set a password (hashed with scrypt on the server).'
-                  : posture?.authMode === 'env_passcode'
-                    ? 'Server operator password secret is active. Sign in with your authorized Gmail ID and password, or use Forgot password? below.'
-                    : 'Sign in with your authorized Operator Gmail ID and password to unlock QR gate verification and audit logs.'}
-              </p>
-
-              <div>
-                <label htmlFor="sec-op-email" className="block text-xs font-medium text-slate-700">
-                  Operator Gmail ID
-                </label>
-                <input
-                  id="sec-op-email"
-                  type="email"
-                  inputMode="email"
-                  required
-                  maxLength={160}
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  enterKeyHint="next"
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder="operator@gmail.com"
-                  className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between">
-                  <label htmlFor="sec-op-password" className="block text-xs font-medium text-slate-700">
-                    {posture?.authMode === 'unclaimed'
-                      ? 'Create Password (min 8 chars)'
-                      : 'Password'}
-                  </label>
-                  {posture?.authMode !== 'unclaimed' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAuthError(null);
-                        setShowRecovery(true);
-                      }}
-                      className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
-                    >
-                      Forgot password?
-                    </button>
-                  )}
-                </div>
-                <div className="relative mt-1">
-                  <input
-                    id="sec-op-password"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    minLength={posture?.authMode === 'unclaimed' ? 8 : 1}
-                    maxLength={128}
-                    autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'current-password'}
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    enterKeyHint="go"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={
-                      posture?.authMode === 'unclaimed'
-                        ? 'Minimum 8 characters...'
-                        : 'Enter password...'
-                    }
-                    className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-                  >
-                    {showPassword ? (
-                      <EyeOff className="h-4 w-4" aria-hidden="true" />
-                    ) : (
-                      <Eye className="h-4 w-4" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {authError && (
-                <p className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700">{authError}</p>
-              )}
-              {authMessage && (
-                <p className="rounded-md bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
-                  {authMessage}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+            <div className="space-y-3">
+              <div
+                role="tablist"
+                aria-label="Operator authentication mode"
+                className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
               >
-                {busy
-                  ? 'Verifying...'
-                  : posture?.authMode === 'unclaimed'
-                    ? 'Claim Operator Access'
-                    : 'Sign In as Operator'}
-              </button>
-            </form>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authView === 'signin'}
+                  onClick={() => {
+                    setAuthView('signin');
+                    setAuthError(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    authView === 'signin'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={authView === 'signup'}
+                  onClick={() => {
+                    setAuthView('signup');
+                    setAuthError(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    authView === 'signup'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Sign Up
+                </button>
+              </div>
+
+              {authView === 'signup' ? (
+                <form noValidate onSubmit={(e) => void handleSignUpSubmit(e)} className="space-y-3">
+                  <p className="text-xs text-slate-600">
+                    Create a new operator account with your Gmail ID and password (hashed with scrypt on the server).
+                  </p>
+
+                  <div>
+                    <label htmlFor="sec-signup-name" className="block text-xs font-medium text-slate-700">
+                      Operator Full Name
+                    </label>
+                    <input
+                      id="sec-signup-name"
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={80}
+                      autoComplete="name"
+                      value={fullNameInput}
+                      onChange={(e) => setFullNameInput(e.target.value)}
+                      placeholder="e.g. Aditya Kumar"
+                      className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="sec-signup-email" className="block text-xs font-medium text-slate-700">
+                      Operator Gmail ID
+                    </label>
+                    <input
+                      id="sec-signup-email"
+                      type="email"
+                      inputMode="email"
+                      required
+                      maxLength={160}
+                      autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="name@gmail.com"
+                      className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="sec-signup-password" className="block text-xs font-medium text-slate-700">
+                      Create Password (min 8 chars)
+                    </label>
+                    <div className="relative mt-1">
+                      <input
+                        id="sec-signup-password"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        maxLength={128}
+                        autoComplete="new-password"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Minimum 8 characters..."
+                        className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Eye className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="sec-signup-confirm" className="block text-xs font-medium text-slate-700">
+                      Confirm Password
+                    </label>
+                    <input
+                      id="sec-signup-confirm"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter your password..."
+                      className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  {authError && (
+                    <p className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700">{authError}</p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full rounded-lg bg-blue-700 px-4 py-2.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    {busy ? 'Creating Account...' : 'Create Operator Account'}
+                  </button>
+                </form>
+              ) : (
+                <form noValidate onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
+                  <p className="text-xs text-slate-600">
+                    {posture?.authMode === 'unclaimed'
+                      ? 'First-run setup: sign in with your authorized Operator Gmail ID and set a password (hashed with scrypt on the server).'
+                      : posture?.authMode === 'env_passcode'
+                        ? 'Sign in with your Operator Gmail ID and password, or switch to Sign Up to register a new operator account.'
+                        : 'Sign in with your Operator Gmail ID and password to unlock QR gate verification and audit logs.'}
+                  </p>
+
+                  <div>
+                    <label htmlFor="sec-op-email" className="block text-xs font-medium text-slate-700">
+                      Operator Gmail ID
+                    </label>
+                    <input
+                      id="sec-op-email"
+                      type="email"
+                      inputMode="email"
+                      required
+                      maxLength={160}
+                      autoComplete="username"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      enterKeyHint="next"
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="operator@gmail.com"
+                      className="mt-1 h-11 w-full rounded-md border border-slate-300 px-3 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label htmlFor="sec-op-password" className="block text-xs font-medium text-slate-700">
+                        {posture?.authMode === 'unclaimed'
+                          ? 'Create Password (min 8 chars)'
+                          : 'Password'}
+                      </label>
+                      {posture?.authMode !== 'unclaimed' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthError(null);
+                            setShowRecovery(true);
+                          }}
+                          className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
+                    <div className="relative mt-1">
+                      <input
+                        id="sec-op-password"
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={posture?.authMode === 'unclaimed' ? 8 : 1}
+                        maxLength={128}
+                        autoComplete={posture?.authMode === 'unclaimed' ? 'new-password' : 'current-password'}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        enterKeyHint="go"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder={
+                          posture?.authMode === 'unclaimed'
+                            ? 'Minimum 8 characters...'
+                            : 'Enter password...'
+                        }
+                        className="h-11 w-full rounded-md border border-slate-300 pl-3 pr-11 text-base sm:text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Eye className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {authError && (
+                    <p className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700">{authError}</p>
+                  )}
+                  {authMessage && (
+                    <p className="rounded-md bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                      {authMessage}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                  >
+                    {busy
+                      ? 'Verifying...'
+                      : posture?.authMode === 'unclaimed'
+                        ? 'Claim Operator Access'
+                        : 'Sign In as Operator'}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
         </section>
 

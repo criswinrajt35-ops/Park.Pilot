@@ -87,6 +87,7 @@ export interface AuditLogEntry {
     | 'auth_success'
     | 'auth_failure'
     | 'operator_claimed'
+    | 'operator_signup'
     | 'passcode_reset'
     | 'recovery_key_rotated'
     | 'recovery_requested'

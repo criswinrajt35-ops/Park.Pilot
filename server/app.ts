@@ -10,6 +10,7 @@ import {
   OperatorClaimSchema,
   OperatorGateActionSchema,
   OperatorLoginSchema,
+  OperatorSignUpSchema,
   QrVerifySchema,
   RecoveryEmailRequestSchema,
   RecoveryResetSchema,
@@ -26,15 +27,18 @@ import {
   isRecoveryKeyConfigured,
   issueAndSendEmailRecoveryChallenge,
   issueBearerToken,
+  registerOperatorAccount,
   requireOperatorAuth,
   sanitizePlate,
   sanitizeText,
   securityHeadersMiddleware,
   signQrPayload,
   verifyAdminEmailMatch,
+  verifyAndResetRegisteredAccountByRecoveryKey,
   verifyAuditChain,
   verifyBearerToken,
   verifyEmailRecoveryChallenge,
+  verifyOperatorAccountPassword,
   verifyOperatorPasscode,
   verifyQrPayload,
   verifyRecoveryKey
@@ -732,11 +736,57 @@ export function createApiApp(): Express {
     });
   });
 
+  app.post('/api/auth/signup', authLimiter, async (req, res) => {
+    const parsed = OperatorSignUpSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error:
+          parsed.error.issues[0]?.message ||
+          'Enter your full name, Gmail ID, and a password (min 8 characters).'
+      });
+      return;
+    }
+
+    const result = await registerOperatorAccount(
+      parsed.data.fullName,
+      parsed.data.email,
+      parsed.data.password
+    );
+    if (!result.ok) {
+      appendAuditLog(
+        'auth_failure',
+        `client:${req.ip || 'unknown'}`,
+        'blocked',
+        'Rejected operator sign-up for already-registered Gmail ID.'
+      );
+      res.status(409).json({ error: result.error });
+      return;
+    }
+
+    const { token, expiresAt } = issueBearerToken(result.email);
+    appendAuditLog(
+      'operator_signup',
+      result.email,
+      'allowed',
+      `New operator account registered (${result.fullName}) with scrypt credentials.`
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({
+      token,
+      expiresAt,
+      authMode: getAuthMode(),
+      recoveryKey: result.recoveryKey,
+      operatorEmail: result.email,
+      operatorName: result.fullName
+    });
+  });
+
   app.post('/api/auth/login', authLimiter, async (req, res) => {
     const mode = getAuthMode();
     if (mode === 'unclaimed') {
       res.status(409).json({
-        error: 'No operator password is set yet. Enter your Gmail ID and create a password to unlock.',
+        error: 'No operator password is set yet. Sign up or create a first-run password to unlock.',
         code: 'UNCLAIMED',
         authMode: mode
       });
@@ -751,6 +801,37 @@ export function createApiApp(): Express {
 
     const emailNormalized = parsed.data.email.trim().toLowerCase();
     const secret = parsed.data.password ?? parsed.data.passcode ?? '';
+
+    const accountCheck = await verifyOperatorAccountPassword(emailNormalized, secret);
+    if (accountCheck.accountFound) {
+      if (!accountCheck.valid) {
+        appendAuditLog(
+          'auth_failure',
+          `client:${req.ip || 'unknown'}`,
+          'blocked',
+          'Invalid password attempt for registered operator account.'
+        );
+        res.status(401).json({ error: 'Invalid Gmail ID or password.', authMode: mode });
+        return;
+      }
+
+      const { token, expiresAt } = issueBearerToken(emailNormalized);
+      appendAuditLog(
+        'auth_success',
+        emailNormalized,
+        'allowed',
+        'Registered operator authenticated via Gmail ID and HMAC-SHA256 Bearer token.'
+      );
+      res.json({
+        token,
+        expiresAt,
+        authMode: mode,
+        operatorEmail: emailNormalized,
+        operatorName: accountCheck.fullName
+      });
+      return;
+    }
+
     const emailValid = verifyAdminEmailMatch(emailNormalized);
     const passwordValid = await verifyOperatorPasscode(secret);
 
@@ -764,7 +845,7 @@ export function createApiApp(): Express {
       res.status(401).json({
         error:
           mode === 'env_passcode'
-            ? 'Invalid Gmail ID or password. Verify your authorized Gmail ID and configured server password secret.'
+            ? 'Invalid Gmail ID or password. Sign in with your registered account, or use Sign Up to create one.'
             : 'Invalid Gmail ID or password.',
         authMode: mode
       });
@@ -781,11 +862,13 @@ export function createApiApp(): Express {
     res.json({ token, expiresAt, authMode: mode, operatorEmail: emailNormalized });
   });
 
-  app.post('/api/auth/recovery-key/rotate', authLimiter, requireOperatorAuth, async (_req, res) => {
-    const recoveryKey = await generateAndStoreRecoveryKey();
+  app.post('/api/auth/recovery-key/rotate', authLimiter, requireOperatorAuth, async (req, res) => {
+    const session = (req as Request & { operatorSession?: { sub?: string } }).operatorSession;
+    const actorEmail = session?.sub || 'operator:primary';
+    const recoveryKey = await generateAndStoreRecoveryKey(session?.sub);
     appendAuditLog(
       'recovery_key_rotated',
-      'operator:primary',
+      actorEmail,
       'allowed',
       'Operator generated a new scrypt-hashed one-time recovery key.'
     );
@@ -847,6 +930,8 @@ export function createApiApp(): Express {
     }
 
     const input = parsed.data;
+    const newSecret = (input.newPassword ?? input.newPasscode ?? '').trim();
+
     if (input.method === 'recovery_key') {
       if (!isRecoveryKeyConfigured()) {
         res.status(503).json({
@@ -857,6 +942,46 @@ export function createApiApp(): Express {
       }
       if (!input.recoveryKey) {
         res.status(400).json({ error: 'Enter your operator recovery key.' });
+        return;
+      }
+
+      const accountReset = await verifyAndResetRegisteredAccountByRecoveryKey(
+        input.recoveryKey,
+        newSecret,
+        input.email
+      );
+      if (accountReset.matched) {
+        if (!accountReset.ok || !accountReset.email) {
+          appendAuditLog(
+            'recovery_failed',
+            `client:${req.ip || 'unknown'}`,
+            'blocked',
+            'Rejected registered operator password reset attempt with invalid recovery key.'
+          );
+          res.status(401).json({ error: 'Invalid recovery key for that operator Gmail ID.' });
+          return;
+        }
+
+        const { token, expiresAt } = issueBearerToken(accountReset.email);
+        appendAuditLog(
+          'passcode_reset',
+          accountReset.email,
+          'allowed',
+          'Registered operator password reset via one-time recovery key.'
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          token,
+          expiresAt,
+          authMode: getAuthMode(),
+          operatorEmail: accountReset.email,
+          envOverrideActive: false
+        });
+        return;
+      }
+
+      if (input.email && !verifyAdminEmailMatch(input.email)) {
+        res.status(401).json({ error: 'No registered operator account found for that Gmail ID, or invalid recovery key.' });
         return;
       }
 
@@ -889,7 +1014,6 @@ export function createApiApp(): Express {
       }
     }
 
-    const newSecret = (input.newPassword ?? input.newPasscode ?? '').trim();
     await applyRecoveredOperatorPasscode(newSecret);
     const { token, expiresAt } = issueBearerToken(EXCLUSIVE_ADMIN_RECOVERY_EMAIL);
     const authMode = getAuthMode();
