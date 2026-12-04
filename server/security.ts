@@ -2,6 +2,16 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { AuditLogEntry, SecurityPosture } from '../src/shared/types';
+import {
+  PersistedAuthSnapshot,
+  StoredOperatorAccount,
+  StoredOperatorCredential,
+  isRemoteKvConfigured,
+  readAuthSnapshotFromDiskSync,
+  readAuthSnapshotFromKv,
+  writeAuthSnapshotToDisk,
+  writeAuthSnapshotToKv
+} from './store';
 
 // Derive consistent signing keys from configured secrets so serverless instances verify tokens reliably;
 // falls back to ephemeral in-memory random bytes when no env secret is set yet.
@@ -22,29 +32,179 @@ function resolveSigningKey(explicitEnv: string | undefined, purpose: string): st
 const SESSION_SECRET = resolveSigningKey(process.env.SESSION_SECRET, 'park-pilot-session-v1');
 const QR_SIGNING_SECRET = process.env.QR_SIGNING_SECRET?.trim() || resolveSigningKey(process.env.SESSION_SECRET, 'park-pilot-qr-v1');
 
-interface OperatorCredential {
-  salt: string;
-  hash: string;
-  claimedAt: string;
-}
+type OperatorCredential = StoredOperatorCredential;
+type OperatorAccount = StoredOperatorAccount;
 
-interface OperatorAccount {
-  email: string;
-  fullName: string;
-  salt: string;
-  hash: string;
-  recoveryKeySalt: string;
-  recoveryKeyHash: string;
-  createdAt: string;
-}
-
-let claimedOperatorCredential: OperatorCredential | null = null;
-let recoveredOperatorCredential: OperatorCredential | null = null;
-let claimedRecoveryKeyCredential: OperatorCredential | null = null;
-const operatorAccounts = new Map<string, OperatorAccount>();
+const initialSnapshot = readAuthSnapshotFromDiskSync();
+let claimedOperatorCredential: OperatorCredential | null = initialSnapshot.claimedOperator;
+let recoveredOperatorCredential: OperatorCredential | null = initialSnapshot.recoveredOperator;
+let claimedRecoveryKeyCredential: OperatorCredential | null = initialSnapshot.claimedRecoveryKey;
+const operatorAccounts = new Map<string, OperatorAccount>(
+  Object.entries(initialSnapshot.accounts)
+);
+let kvHydrated = false;
 const usedRecoveryChallenges = new Map<string, number>();
 const failedChallengeAttempts = new Map<string, number>();
 let blockedRequestsCount = 0;
+
+function exportAuthSnapshot(): PersistedAuthSnapshot {
+  const accounts: Record<string, OperatorAccount> = {};
+  for (const [email, acct] of operatorAccounts.entries()) {
+    accounts[email] = acct;
+  }
+  return {
+    version: 1,
+    claimedOperator: claimedOperatorCredential,
+    recoveredOperator: recoveredOperatorCredential,
+    claimedRecoveryKey: claimedRecoveryKeyCredential,
+    accounts
+  };
+}
+
+async function persistAuthState(): Promise<void> {
+  const snapshot = exportAuthSnapshot();
+  writeAuthSnapshotToDisk(snapshot);
+  await writeAuthSnapshotToKv(snapshot);
+}
+
+function mergeSnapshotIntoMemory(snapshot: PersistedAuthSnapshot): void {
+  if (!claimedOperatorCredential && snapshot.claimedOperator) {
+    claimedOperatorCredential = snapshot.claimedOperator;
+  }
+  if (!recoveredOperatorCredential && snapshot.recoveredOperator) {
+    recoveredOperatorCredential = snapshot.recoveredOperator;
+  }
+  if (!claimedRecoveryKeyCredential && snapshot.claimedRecoveryKey) {
+    claimedRecoveryKeyCredential = snapshot.claimedRecoveryKey;
+  }
+  for (const [email, acct] of Object.entries(snapshot.accounts)) {
+    const key = email.toLowerCase();
+    if (!operatorAccounts.has(key)) {
+      operatorAccounts.set(key, acct);
+    }
+  }
+}
+
+const VAULT_COOKIE_NAME = 'pkp_op_vault';
+
+function parseCookieHeader(header: string | undefined): Record<string, string> {
+  if (!header) return {};
+  const cookies: Record<string, string> = {};
+  for (const pair of header.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const name = pair.slice(0, idx).trim();
+    const val = pair.slice(idx + 1).trim();
+    if (name) {
+      cookies[name] = val;
+    }
+  }
+  return cookies;
+}
+
+export function verifySameOriginIfPresent(req: Request): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+        : '';
+    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+    const expectedHost = forwardedHost || hostHeader;
+    if (!expectedHost) return true;
+    return originHost === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+export async function hydrateAuthState(req?: Request): Promise<void> {
+  const diskSnap = readAuthSnapshotFromDiskSync();
+  mergeSnapshotIntoMemory(diskSnap);
+
+  if (!kvHydrated && isRemoteKvConfigured()) {
+    kvHydrated = true;
+    const kvSnap = await readAuthSnapshotFromKv();
+    if (kvSnap) {
+      mergeSnapshotIntoMemory(kvSnap);
+    }
+  }
+
+  if (req) {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const rawVault = cookies[VAULT_COOKIE_NAME];
+    if (rawVault) {
+      const dotIdx = rawVault.indexOf('.');
+      if (dotIdx > 0) {
+        const b64 = rawVault.slice(0, dotIdx);
+        const sig = rawVault.slice(dotIdx + 1);
+        const expectedSig = crypto
+          .createHmac('sha256', SESSION_SECRET)
+          .update(`vault:${b64}`)
+          .digest('base64url');
+        if (timingSafeEqualStr(sig, expectedSig)) {
+          try {
+            const parsed = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) as {
+              accounts?: OperatorAccount[];
+            };
+            if (Array.isArray(parsed.accounts)) {
+              for (const acct of parsed.accounts) {
+                if (
+                  acct &&
+                  typeof acct.email === 'string' &&
+                  typeof acct.fullName === 'string' &&
+                  typeof acct.salt === 'string' &&
+                  typeof acct.hash === 'string' &&
+                  typeof acct.recoveryKeySalt === 'string' &&
+                  typeof acct.recoveryKeyHash === 'string'
+                ) {
+                  const key = acct.email.toLowerCase();
+                  if (!operatorAccounts.has(key)) {
+                    operatorAccounts.set(key, acct);
+                  }
+                }
+              }
+            }
+          } catch {
+            // Ignore malformed vault cookie
+          }
+        }
+      }
+    }
+  }
+}
+
+export function setSignedAccountVaultCookie(req: Request, res: Response): void {
+  if (operatorAccounts.size === 0) return;
+  const recentAccounts = Array.from(operatorAccounts.values()).slice(-8);
+  const payloadB64 = Buffer.from(JSON.stringify({ accounts: recentAccounts }), 'utf8').toString(
+    'base64url'
+  );
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`vault:${payloadB64}`)
+    .digest('base64url');
+
+  const isHttps =
+    req.secure ||
+    (typeof req.headers['x-forwarded-proto'] === 'string' &&
+      req.headers['x-forwarded-proto'].split(',')[0].trim() === 'https');
+
+  const attrs = [
+    `${VAULT_COOKIE_NAME}=${payloadB64}.${sig}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${30 * 24 * 60 * 60}`
+  ];
+  if (isHttps) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
 
 // Tamper-evident SHA-256 hash-chained audit log
 const auditLog: AuditLogEntry[] = [];
@@ -262,7 +422,8 @@ export const OperatorSignUpSchema = z
   .object({
     fullName: z.string().trim().min(2, 'Enter your full name (at least 2 characters).').max(80),
     email: z.string().trim().email('Enter a valid Gmail ID (e.g. name@gmail.com).').max(160),
-    password: z.string().max(128)
+    password: z.string().max(128),
+    confirmPassword: z.string().max(128).optional()
   })
   .refine(
     (data) => {
@@ -270,6 +431,13 @@ export const OperatorSignUpSchema = z
       return secret.length >= 8 && secret.length <= 128;
     },
     { message: 'Password must be at least 8 characters.' }
+  )
+  .refine(
+    (data) => {
+      if (data.confirmPassword === undefined) return true;
+      return data.password.trim() === data.confirmPassword.trim();
+    },
+    { message: 'Password and confirmation do not match.' }
   );
 
 export const OperatorLoginSchema = z
@@ -442,6 +610,7 @@ export async function generateAndStoreRecoveryKey(subjectEmail?: string): Promis
     const account = operatorAccounts.get(normalized)!;
     account.recoveryKeySalt = salt;
     account.recoveryKeyHash = hash;
+    await persistAuthState();
     return formatted;
   }
 
@@ -450,6 +619,7 @@ export async function generateAndStoreRecoveryKey(subjectEmail?: string): Promis
     hash,
     claimedAt: new Date().toISOString()
   };
+  await persistAuthState();
   return formatted;
 }
 
@@ -676,6 +846,7 @@ export async function registerOperatorAccount(
     recoveryKeyHash,
     createdAt: new Date().toISOString()
   });
+  await persistAuthState();
 
   return {
     ok: true,
@@ -737,6 +908,7 @@ export async function verifyAndResetRegisteredAccountByRecoveryKey(
     const newSalt = crypto.randomBytes(16).toString('hex');
     account.salt = newSalt;
     account.hash = await hashPasscode(newPassword.trim(), newSalt);
+    await persistAuthState();
     return { matched: true, ok: true, email: account.email };
   }
 
@@ -750,6 +922,7 @@ export async function verifyAndResetRegisteredAccountByRecoveryKey(
       const newSalt = crypto.randomBytes(16).toString('hex');
       account.salt = newSalt;
       account.hash = await hashPasscode(newPassword.trim(), newSalt);
+      await persistAuthState();
       return { matched: true, ok: true, email: account.email };
     }
   }
@@ -771,6 +944,7 @@ export async function claimFirstRunOperator(password: string): Promise<boolean> 
     hash,
     claimedAt: new Date().toISOString()
   };
+  await persistAuthState();
   return true;
 }
 
@@ -789,6 +963,7 @@ export async function applyRecoveredOperatorPasscode(newPassword: string): Promi
     recoveredOperatorCredential = null;
     claimedOperatorCredential = credential;
   }
+  await persistAuthState();
 }
 
 export async function verifyOperatorPasscode(password: string): Promise<boolean> {

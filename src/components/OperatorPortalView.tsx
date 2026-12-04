@@ -464,7 +464,8 @@ export const OperatorPortalView: React.FC<OperatorPortalViewProps> = ({
         body: JSON.stringify({
           fullName: cleanedName,
           email: cleanedEmail,
-          password: cleanedPassword
+          password: cleanedPassword,
+          confirmPassword: cleanedConfirm
         })
       });
 

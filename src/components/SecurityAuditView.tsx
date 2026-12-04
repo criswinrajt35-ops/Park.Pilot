@@ -164,7 +164,8 @@ export const SecurityAuditView: React.FC<SecurityAuditViewProps> = ({
         body: JSON.stringify({
           fullName: cleanedName,
           email: cleanedEmail,
-          password: cleanedPassword
+          password: cleanedPassword,
+          confirmPassword: cleanedConfirm
         })
       });
       const data = await parseAuthResponse(res);

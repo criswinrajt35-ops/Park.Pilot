@@ -24,6 +24,7 @@ import {
   getAuthMode,
   getConfiguredEnvPassword,
   getSecurityPosture,
+  hydrateAuthState,
   isRecoveryKeyConfigured,
   issueAndSendEmailRecoveryChallenge,
   issueBearerToken,
@@ -32,6 +33,7 @@ import {
   sanitizePlate,
   sanitizeText,
   securityHeadersMiddleware,
+  setSignedAccountVaultCookie,
   signQrPayload,
   verifyAdminEmailMatch,
   verifyAndResetRegisteredAccountByRecoveryKey,
@@ -41,7 +43,8 @@ import {
   verifyOperatorAccountPassword,
   verifyOperatorPasscode,
   verifyQrPayload,
-  verifyRecoveryKey
+  verifyRecoveryKey,
+  verifySameOriginIfPresent
 } from './security';
 import { ParkingBooking, ParkingFacility } from '../src/shared/types';
 
@@ -676,12 +679,18 @@ export function createApiApp(): Express {
     res.json({ facility });
   });
 
-  app.get('/api/security/posture', readLimiter, (req, res) => {
+  app.get('/api/security/posture', readLimiter, async (req, res) => {
+    await hydrateAuthState(req);
     res.setHeader('Cache-Control', 'no-store');
     res.json(getSecurityPosture(req.headers.authorization));
   });
 
   app.post('/api/auth/claim', authLimiter, async (req, res) => {
+    if (!verifySameOriginIfPresent(req)) {
+      res.status(403).json({ error: 'Cross-origin authentication request rejected.' });
+      return;
+    }
+    await hydrateAuthState(req);
     const parsed = OperatorClaimSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -737,6 +746,12 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/auth/signup', authLimiter, async (req, res) => {
+    if (!verifySameOriginIfPresent(req)) {
+      res.status(403).json({ error: 'Cross-origin authentication request rejected.' });
+      return;
+    }
+    await hydrateAuthState(req);
+
     const parsed = OperatorSignUpSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -764,6 +779,7 @@ export function createApiApp(): Express {
     }
 
     const { token, expiresAt } = issueBearerToken(result.email);
+    setSignedAccountVaultCookie(req, res);
     appendAuditLog(
       'operator_signup',
       result.email,
@@ -783,6 +799,12 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/auth/login', authLimiter, async (req, res) => {
+    if (!verifySameOriginIfPresent(req)) {
+      res.status(403).json({ error: 'Cross-origin authentication request rejected.' });
+      return;
+    }
+    await hydrateAuthState(req);
+
     const mode = getAuthMode();
     if (mode === 'unclaimed') {
       res.status(409).json({
@@ -816,6 +838,7 @@ export function createApiApp(): Express {
       }
 
       const { token, expiresAt } = issueBearerToken(emailNormalized);
+      setSignedAccountVaultCookie(req, res);
       appendAuditLog(
         'auth_success',
         emailNormalized,
@@ -863,9 +886,11 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/auth/recovery-key/rotate', authLimiter, requireOperatorAuth, async (req, res) => {
+    await hydrateAuthState(req);
     const session = (req as Request & { operatorSession?: { sub?: string } }).operatorSession;
     const actorEmail = session?.sub || 'operator:primary';
     const recoveryKey = await generateAndStoreRecoveryKey(session?.sub);
+    setSignedAccountVaultCookie(req, res);
     appendAuditLog(
       'recovery_key_rotated',
       actorEmail,
@@ -921,6 +946,12 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/auth/recover/reset', authLimiter, async (req, res) => {
+    if (!verifySameOriginIfPresent(req)) {
+      res.status(403).json({ error: 'Cross-origin authentication request rejected.' });
+      return;
+    }
+    await hydrateAuthState(req);
+
     const parsed = RecoveryResetSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -963,6 +994,7 @@ export function createApiApp(): Express {
         }
 
         const { token, expiresAt } = issueBearerToken(accountReset.email);
+        setSignedAccountVaultCookie(req, res);
         appendAuditLog(
           'passcode_reset',
           accountReset.email,
